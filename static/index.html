@@ -8,67 +8,83 @@
       body {
         margin: 0;
         font-family: Arial, sans-serif;
+        background: #0a0a0f;
+        color: #e0e0e8;
       }
 
-      .top {
+      #toolbar {
         position: relative;
-        padding: 8px;
-        border-bottom: 1px solid #ddd;
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        background: #11131a;
+        border-bottom: 1px solid #2a2f3a;
+        padding: 14px 16px;
+        z-index: 10;
       }
 
       .brand {
-        position: absolute;
-        left: 10px;
-        top: 50%;
-        transform: translateY(-50%);
         font-size: 20px;
         font-weight: 700;
-        color: #222;
+        color: #f1f4ff;
+        margin-right: 4px;
+        white-space: nowrap;
       }
 
-      .search-wrap {
-        display: flex;
-        gap: 8px;
-        justify-content: center;
-      }
-
-      .filters {
-        display: flex;
-        gap: 12px;
-        align-items: center;
-        justify-content: center;
-        margin-top: 8px;
-        font-size: 13px;
-      }
-
-      .slider-wrap {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-      }
-
-      .slider-value {
-        min-width: 34px;
-        text-align: right;
+      .nav-divider {
+        width: 1px;
+        height: 20px;
+        background: #2a2f3a;
+        flex-shrink: 0;
       }
 
       .search-input {
-        width: 420px;
-        max-width: 70vw;
         padding: 8px;
         font-size: 14px;
+        background: #181c25;
+        color: #e0e0e8;
+        border: 1px solid #343b4a;
+        border-radius: 4px;
+        width: 320px;
+        max-width: 35vw;
+        outline: none;
+        font-family: inherit;
       }
+      .search-input:focus { border-color: #4c5a75; }
 
       .search-btn {
         padding: 8px 12px;
         font-size: 14px;
         cursor: pointer;
+        background: #202633;
+        color: #e0e0e8;
+        border: 1px solid #343b4a;
+        border-radius: 4px;
+        font-family: inherit;
+      }
+      .search-btn:hover { background: #252c3b; }
+
+      .toggle-btn {
+        padding: 6px 10px;
+        font-size: 13px;
+        cursor: pointer;
+        border: 1px solid #343b4a;
+        border-radius: 4px;
+        background: #202633;
+        color: #b8c1d9;
+        font-family: inherit;
+      }
+      .toggle-btn:hover { background: #252c3b; }
+      .toggle-btn.active {
+        background: #2f5a3f;
+        border-color: #3a7a54;
+        color: #d9ffe8;
       }
 
       .status {
-        padding: 4px 8px;
         font-size: 13px;
-        color: #555;
+        color: #a9b3c8;
+        white-space: nowrap;
       }
 
       .grid {
@@ -87,19 +103,33 @@
         aspect-ratio: 1 / 1;
         object-fit: cover;
         display: block;
-        background: #f2f2f2;
+        background: #1a1f2a;
       }
 
+      .nav-btn {
+        text-decoration: none;
+        color: #b8c1d9;
+        font-size: 13px;
+        font-weight: 600;
+        padding: 5px 10px;
+        border-radius: 6px;
+        transition: background 0.15s, color 0.15s;
+      }
+      .nav-btn:hover { background: #252c3b; color: #f1f4ff; }
       .score {
         margin-top: 2px;
         font-size: 12px;
+        color: #a9b3c8;
       }
     </style>
   </head>
   <body>
-    <header class="top">
-      <div class="brand">BedreFINN</div>
-      <form id="search-form" class="search-wrap">
+    <header id="toolbar">
+      <span class="brand">BedreFINN</span>
+      <a href="/" class="nav-btn active">Søk</a>
+      <a href="/sky" class="nav-btn">✦ Sky</a>
+      <div class="nav-divider"></div>
+      <form id="search-form">
         <input
           id="query"
           class="search-input"
@@ -109,20 +139,10 @@
         />
         <button class="search-btn" type="submit">Søk</button>
       </form>
-      <div class="filters">
-        <label>
-          <input id="free-only" type="checkbox" />
-          Gis bort
-        </label>
-        <label class="slider-wrap" for="min-score">
-          Prosent match
-          <input id="min-score" type="range" min="10" max="99" step="1" value="10" />
-          <span id="min-score-value" class="slider-value">10%</span>
-        </label>
-      </div>
+      <button id="free-btn" class="toggle-btn" type="button">Gis bort</button>
+      <span id="status" class="status">Søk etter møbler basert på beskrivelse.</span>
     </header>
 
-    <div id="status" class="status">Søk etter møbler basert på beskrivelse.</div>
     <main id="results" class="grid"></main>
 
     <script>
@@ -130,12 +150,52 @@
       const queryInput = document.getElementById("query");
       const resultsEl = document.getElementById("results");
       const statusEl = document.getElementById("status");
-      const freeOnlyInput = document.getElementById("free-only");
-      const minScoreInput = document.getElementById("min-score");
-      const minScoreValueEl = document.getElementById("min-score-value");
+      const freeBtn = document.getElementById("free-btn");
+      const navLinks = document.querySelectorAll(".nav-btn");
+      const DEFAULT_MIN_MATCH_PCT = 10;
+      let freeOnly = false;
 
       function setStatus(text) {
         statusEl.textContent = text;
+      }
+
+      function syncStateInUrl(query, onlyFree) {
+        const params = new URLSearchParams(window.location.search);
+        if (query) {
+          params.set("q", query);
+        } else {
+          params.delete("q");
+        }
+        if (onlyFree) {
+          params.set("free", "1");
+        } else {
+          params.delete("free");
+        }
+        const search = params.toString();
+        const nextUrl = `${window.location.pathname}${search ? `?${search}` : ""}`;
+        window.history.replaceState(null, "", nextUrl);
+      }
+
+      function syncNavLinks(query, onlyFree) {
+        for (const link of navLinks) {
+          const url = new URL(link.href, window.location.origin);
+          if (query) {
+            url.searchParams.set("q", query);
+          } else {
+            url.searchParams.delete("q");
+          }
+          if (onlyFree) {
+            url.searchParams.set("free", "1");
+          } else {
+            url.searchParams.delete("free");
+          }
+          link.href = `${url.pathname}${url.search}${url.hash}`;
+        }
+      }
+
+      function setFreeOnly(nextValue) {
+        freeOnly = nextValue;
+        freeBtn.classList.toggle("active", freeOnly);
       }
 
       function renderResults(results) {
@@ -168,47 +228,62 @@
 
       function readFilters() {
         return {
-          freeOnly: freeOnlyInput.checked,
-          minMatchPct: Number(minScoreInput.value),
+          freeOnly,
+          minMatchPct: DEFAULT_MIN_MATCH_PCT,
         };
       }
 
-      function updateMinScoreLabel() {
-        minScoreValueEl.textContent = `${Number(minScoreInput.value)}%`;
-      }
-
       async function runSearch(query) {
-        if (!query.trim()) {
+        const cleanedQuery = query.trim();
+        if (!cleanedQuery) {
+          syncStateInUrl("", freeOnly);
+          syncNavLinks("", freeOnly);
           resultsEl.innerHTML = "";
           setStatus("Skriv inn et søkeuttrykk.");
           return;
         }
 
+        syncStateInUrl(cleanedQuery, freeOnly);
+        syncNavLinks(cleanedQuery, freeOnly);
         const filters = readFilters();
         setStatus("Søker...");
         try {
           const resp = await fetch(
-            `/search/?query=${encodeURIComponent(query)}&limit=1000&free_only=${filters.freeOnly}&min_match_pct=${filters.minMatchPct}`,
+            `/search/?query=${encodeURIComponent(cleanedQuery)}&limit=10000&free_only=${filters.freeOnly}&min_match_pct=${filters.minMatchPct}`,
           );
           if (!resp.ok) throw new Error(`Search failed (${resp.status})`);
           const data = await resp.json();
           const results = data.results || [];
           renderResults(results);
           setStatus(
-            `Fant ${results.length} treff for "${query}" (gis bort: ${filters.freeOnly ? "på" : "av"}, prosent match: ${filters.minMatchPct}%)`,
+            `Fant ${results.length} treff for "${cleanedQuery}" (gis bort: ${filters.freeOnly ? "på" : "av"}, prosent match: ${filters.minMatchPct}%)`,
           );
         } catch (err) {
           setStatus(`Error: ${err.message}`);
         }
       }
 
-      minScoreInput.addEventListener("input", updateMinScoreLabel);
-      updateMinScoreLabel();
-
       form.addEventListener("submit", (e) => {
         e.preventDefault();
         runSearch(queryInput.value);
       });
+
+      const initialQuery = new URLSearchParams(window.location.search).get("q") || "";
+      const initialFreeOnly = new URLSearchParams(window.location.search).get("free") === "1";
+      setFreeOnly(initialFreeOnly);
+      queryInput.value = initialQuery;
+      syncNavLinks(initialQuery, freeOnly);
+      freeBtn.addEventListener("click", () => {
+        setFreeOnly(!freeOnly);
+        syncStateInUrl(queryInput.value.trim(), freeOnly);
+        syncNavLinks(queryInput.value.trim(), freeOnly);
+        if (queryInput.value.trim()) {
+          runSearch(queryInput.value);
+        }
+      });
+      if (initialQuery) {
+        runSearch(initialQuery);
+      }
     </script>
   </body>
 </html>

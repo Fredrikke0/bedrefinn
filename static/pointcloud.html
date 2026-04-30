@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Embedding Point Cloud</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #0a0a0f;
+      color: #e0e0e8;
+      font-family: Arial, sans-serif;
+      overflow: hidden;
+      height: 100dvh;
+    }
+
+    #canvas-wrap { position: fixed; inset: 0; }
+
+    /* ── Top bar (matches index.html .top) ── */
+    #toolbar {
+      position: relative;
+      display: flex; gap: 8px; align-items: center;
+      background: #11131a;
+      border-bottom: 1px solid #2a2f3a;
+      padding: 14px 16px;
+      z-index: 10;
+    }
+
+    .brand {
+      font-size: 20px; font-weight: 700; color: #f1f4ff;
+      margin-right: 4px; white-space: nowrap;
+    }
+
+    .nav-btn {
+      text-decoration: none;
+      color: #b8c1d9;
+      font-size: 13px; font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 6px;
+      white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-btn:hover { background: #252c3b; color: #f1f4ff; }
+    .nav-btn.active { background: #202633; color: #f1f4ff; }
+    .nav-divider {
+      width: 1px; height: 20px;
+      background: #2a2f3a;
+      flex-shrink: 0;
+    }
+
+    #toolbar input[type="text"] {
+      padding: 8px;
+      font-size: 14px;
+      border: 1px solid #343b4a;
+      border-radius: 4px;
+      background: #181c25;
+      color: #e0e0e8;
+      width: 280px;
+      max-width: 30vw;
+      outline: none;
+      font-family: inherit;
+    }
+    #toolbar input[type="text"]:focus { border-color: #4c5a75; }
+
+    #search-btn {
+      padding: 8px 12px;
+      font-size: 14px;
+      cursor: pointer;
+      border: 1px solid #343b4a;
+      border-radius: 4px;
+      background: #202633;
+      color: #e0e0e8;
+      font-family: inherit;
+    }
+    #search-btn:hover { background: #252c3b; }
+    #search-btn:disabled { color: #aaa; cursor: default; }
+
+    .toggle-btn {
+      padding: 6px 10px;
+      font-size: 13px;
+      cursor: pointer;
+      border: 1px solid #343b4a;
+      border-radius: 4px;
+      background: #202633;
+      color: #b8c1d9;
+      font-family: inherit;
+    }
+    .toggle-btn:hover { background: #252c3b; }
+    .toggle-btn.active {
+      background: #2f5a3f;
+      border-color: #3a7a54;
+      color: #d9ffe8;
+    }
+
+    #reset-btn {
+      padding: 6px 10px;
+      font-size: 13px;
+      cursor: pointer;
+      border: 1px solid #343b4a;
+      border-radius: 4px;
+      background: #202633;
+      color: #b8c1d9;
+      font-family: inherit;
+    }
+    #reset-btn:hover { background: #252c3b; }
+
+    #status {
+      font-size: 13px;
+      color: #a9b3c8;
+      white-space: nowrap;
+    }
+
+    /* ── Legend ── */
+    #legend {
+      position: fixed;
+      bottom: 20px; left: 20px;
+      background: #11131a;
+      border: 1px solid #2a2f3a;
+      border-radius: 8px;
+      padding: 12px 16px;
+      font-size: 12px;
+      color: #d5dced;
+      z-index: 10;
+      display: none;
+    }
+    #legend h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+                 color: #8d9aba; margin-bottom: 8px; }
+    .leg-row { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
+    .leg-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+
+    /* ── Tooltip ── */
+    #tooltip {
+      position: fixed;
+      pointer-events: none;
+      display: none;
+      background: #11131a;
+      border: 1px solid #2a2f3a;
+      border-radius: 8px;
+      padding: 14px 16px;
+      max-width: 290px;
+      z-index: 20;
+      font-size: 13px;
+      color: #e0e0e8;
+      box-shadow: 0 4px 18px rgba(0,0,0,0.35);
+      transition: border-color 0.15s;
+    }
+    #tooltip.pinned {
+      pointer-events: auto;
+      border-color: #4c5a75;
+    }
+    #tooltip img {
+      width: 100%; border-radius: 6px; margin-bottom: 8px;
+      display: block; object-fit: cover; max-height: 190px;
+    }
+    #tooltip .tt-title { font-weight: 700; line-height: 1.3; margin-bottom: 4px; }
+    #tooltip .tt-meta  { font-size: 11px; color: #8d9aba; }
+    #tooltip .tt-match { font-size: 12px; font-weight: 700; margin-top: 4px; }
+    #tt-visit {
+      display: none;
+      margin-top: 10px;
+      width: 100%;
+      background: #202633;
+      border: none; border-radius: 6px;
+      color: #e0e0e8; font-size: 12px; font-weight: 600;
+      padding: 7px 0; cursor: pointer;
+      transition: background 0.15s;
+      font-family: inherit;
+    }
+    #tt-visit:hover { background: #252c3b; }
+    #tt-close {
+      display: none;
+      position: absolute; top: 7px; right: 7px;
+      background: #202633; border: none; border-radius: 50%;
+      color: #b8c1d9; font-size: 12px; font-weight: 700; cursor: pointer;
+      width: 20px; height: 20px; line-height: 20px; text-align: center;
+      padding: 0;
+    }
+    #tt-close:hover { background: #2b3446; color: #f1f4ff; }
+
+    /* ── Controls hint ── */
+    #hint {
+      position: fixed; bottom: 20px; right: 20px;
+      font-size: 11px; color: rgba(200,200,220,0.45);
+      text-align: right; line-height: 1.7;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+
+<div id="canvas-wrap"></div>
+
+<div id="toolbar">
+  <span class="brand">BedreFINN</span>
+  <a href="/" class="nav-btn">Søk</a>
+  <a href="/sky" class="nav-btn active">✦ Sky</a>
+  <div class="nav-divider"></div>
+  <input id="q" type="text" placeholder="Søk for å farge etter likhet…" />
+  <button id="search-btn">Søk</button>
+  <button id="free-btn" class="toggle-btn" type="button">Gis bort</button>
+  <button id="reset-btn" title="Reset colors">✕</button>
+  <span id="status">Laster…</span>
+</div>
+
+<div id="legend">
+  <h3>Match %</h3>
+  <div class="leg-row"><div class="leg-dot" style="background:#00ffaa"></div><span>≥ 90 %</span></div>
+  <div class="leg-row"><div class="leg-dot" style="background:#aaee44"></div><span>≥ 75 %</span></div>
+  <div class="leg-row"><div class="leg-dot" style="background:#ffcc00"></div><span>≥ 60 %</span></div>
+  <div class="leg-row"><div class="leg-dot" style="background:#ff6622"></div><span>≥ 40 %</span></div>
+  <div class="leg-row"><div class="leg-dot" style="background:#8899bb"></div><span>No match</span></div>
+</div>
+
+<div id="tooltip">
+  <button id="tt-close">✕</button>
+  <img id="tt-img" src="" alt="" />
+  <div class="tt-title" id="tt-title"></div>
+  <div class="tt-meta"  id="tt-meta"></div>
+  <div class="tt-match" id="tt-match"></div>
+  <button id="tt-visit">Åpne annonse ↗</button>
+</div>
+
+<div id="hint">
+  Dra · Scroll for zoom · Høyreklikk-dra for pan
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three":          "https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js",
+    "three/addons/":  "https://cdn.jsdelivr.net/npm/three@0.165.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ── Scene setup ──────────────────────────────────────────────────────────────
+const wrap = document.getElementById('canvas-wrap');
+const toolbarEl = document.getElementById('toolbar');
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+wrap.appendChild(renderer.domElement);
+
+function syncCanvasOffset() {
+  wrap.style.top = `${toolbarEl.offsetHeight}px`;
+}
+
+syncCanvasOffset();
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0a0f);
+scene.fog = new THREE.FogExp2(0x0a0a0f, 0.018);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.01, 500);
+camera.position.set(0, 0, 50);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 2;
+controls.maxDistance = 120;
+
+window.addEventListener('resize', () => {
+  syncCanvasOffset();
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ── Particles ─────────────────────────────────────────────────────────────────
+let points = null;           // THREE.Points
+let pointsMeta = [];         // parallel array of {id, title, price, url, image_src, match_pct}
+let geometry = null;
+const HOVER_COLOR = new THREE.Color(0xffffff);
+
+const DEFAULT_COLOR = new THREE.Color(0x8899bb);  // visible blue-grey, not dark
+const HIGHLIGHT_COLORS = [
+  { thresh: 0.90, color: new THREE.Color(0x00ffaa) },
+  { thresh: 0.75, color: new THREE.Color(0xaaee44) },
+  { thresh: 0.60, color: new THREE.Color(0xffcc00) },
+  { thresh: 0.40, color: new THREE.Color(0xff6622) },
+];
+const MATCH_BLEND_FACTOR = 0.72;
+
+function matchColor(matchPct) {
+  if (matchPct === null || matchPct === undefined) return DEFAULT_COLOR;
+  const p = matchPct / 100;
+  for (const { thresh, color } of HIGHLIGHT_COLORS) {
+    if (p >= thresh) return color;
+  }
+  return HIGHLIGHT_COLORS[HIGHLIGHT_COLORS.length - 1].color;
+}
+
+function positionGradientColor(nx, ny, nz) {
+  // Create smooth, cluster-friendly color transitions from 3D position.
+  const hue = (Math.atan2(ny, nx) / (Math.PI * 2) + 1) % 1;
+  const sat = 0.48 + 0.28 * ((nz + 1) * 0.5);
+  const lig = 0.38 + 0.18 * ((ny + 1) * 0.5);
+  return new THREE.Color().setHSL(hue, sat, lig);
+}
+
+function buildPoints(data) {
+  if (points) { scene.remove(points); geometry?.dispose(); }
+
+  const n = data.length;
+  const positions = new Float32Array(n * 3);
+  const colors    = new Float32Array(n * 3);
+  const sizes     = new Float32Array(n);
+  pointsMeta      = [];
+
+  // Centre the cloud
+  let cx = 0, cy = 0, cz = 0;
+  for (const d of data) { cx += d.x; cy += d.y; cz += d.z; }
+  cx /= n; cy /= n; cz /= n;
+
+  let maxAbsX = 0, maxAbsY = 0, maxAbsZ = 0;
+  for (const d of data) {
+    maxAbsX = Math.max(maxAbsX, Math.abs(d.x - cx));
+    maxAbsY = Math.max(maxAbsY, Math.abs(d.y - cy));
+    maxAbsZ = Math.max(maxAbsZ, Math.abs(d.z - cz));
+  }
+  const invMaxX = maxAbsX > 0 ? 1 / maxAbsX : 1;
+  const invMaxY = maxAbsY > 0 ? 1 / maxAbsY : 1;
+  const invMaxZ = maxAbsZ > 0 ? 1 / maxAbsZ : 1;
+
+  const SPREAD = 2.6;   // slightly larger spacing between points
+
+  for (let i = 0; i < n; i++) {
+    const d = data[i];
+    const dx = d.x - cx;
+    const dy = d.y - cy;
+    const dz = d.z - cz;
+    positions[i*3]   = dx * SPREAD;
+    positions[i*3+1] = dy * SPREAD;
+    positions[i*3+2] = dz * SPREAD;
+
+    const nx = dx * invMaxX;
+    const ny = dy * invMaxY;
+    const nz = dz * invMaxZ;
+    const base = positionGradientColor(nx, ny, nz);
+    const hasMatch = d.match_pct !== null && d.match_pct !== undefined;
+    const c = hasMatch ? matchColor(d.match_pct) : base;
+    const blend = hasMatch ? MATCH_BLEND_FACTOR : 0;
+    colors[i*3]   = base.r * (1 - blend) + c.r * blend;
+    colors[i*3+1] = base.g * (1 - blend) + c.g * blend;
+    colors[i*3+2] = base.b * (1 - blend) + c.b * blend;
+
+    sizes[i] = (d.match_pct !== null && d.match_pct !== undefined) ? 0.55 : 0.25;
+    pointsMeta.push({ id: d.id, title: d.title, price: d.price,
+                      url: d.url, image_src: d.image_src, match_pct: d.match_pct });
+  }
+
+  geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('color',    new THREE.BufferAttribute(colors,    3));
+  geometry.setAttribute('size',     new THREE.BufferAttribute(sizes,     1));
+
+  const mat = new THREE.ShaderMaterial({
+    vertexColors: true,
+    transparent: true,
+    depthWrite: false,
+    uniforms: { uPixelRatio: { value: devicePixelRatio } },
+    vertexShader: `
+      attribute float size;
+      varying vec3 vColor;
+      uniform float uPixelRatio;
+      void main() {
+        vColor = color;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = size * uPixelRatio * (300.0 / -mv.z);
+        gl_Position  = projectionMatrix * mv;
+      }`,
+    fragmentShader: `
+      varying vec3 vColor;
+      void main() {
+        float d = length(gl_PointCoord - 0.5);
+        if (d > 0.5) discard;
+        float alpha = smoothstep(0.5, 0.3, d);
+        gl_FragColor = vec4(vColor, alpha);
+      }`,
+  });
+
+  points = new THREE.Points(geometry, mat);
+  scene.add(points);
+}
+
+// ── Load initial point cloud ──────────────────────────────────────────────────
+const statusEl  = document.getElementById('status');
+const legendEl  = document.getElementById('legend');
+
+async function loadPointCloud() {
+  statusEl.textContent = 'Laster UMAP…';
+  try {
+    const res = await fetch('/pointcloud');
+    const { points: data } = await res.json();
+    buildPoints(data);
+    statusEl.textContent = `${data.length} annonser`;
+  } catch (e) {
+    statusEl.textContent = 'Feil ved lasting';
+    console.error(e);
+  }
+}
+
+loadPointCloud();
+
+// ── Search & color overlay ───────────────────────────────────────────────────
+const searchBtn = document.getElementById('search-btn');
+const freeBtn   = document.getElementById('free-btn');
+const resetBtn  = document.getElementById('reset-btn');
+const qEl       = document.getElementById('q');
+const navLinks  = document.querySelectorAll('.nav-btn');
+let freeOnly = false;
+
+function syncStateInUrl(query, onlyFree) {
+  const params = new URLSearchParams(window.location.search);
+  if (query) {
+    params.set('q', query);
+  } else {
+    params.delete('q');
+  }
+  if (onlyFree) {
+    params.set('free', '1');
+  } else {
+    params.delete('free');
+  }
+  const search = params.toString();
+  const nextUrl = `${window.location.pathname}${search ? `?${search}` : ''}`;
+  window.history.replaceState(null, '', nextUrl);
+}
+
+function syncNavLinks(query, onlyFree) {
+  for (const link of navLinks) {
+    const url = new URL(link.href, window.location.origin);
+    if (query) {
+      url.searchParams.set('q', query);
+    } else {
+      url.searchParams.delete('q');
+    }
+    if (onlyFree) {
+      url.searchParams.set('free', '1');
+    } else {
+      url.searchParams.delete('free');
+    }
+    link.href = `${url.pathname}${url.search}${url.hash}`;
+  }
+}
+
+function setFreeOnly(nextValue) {
+  freeOnly = nextValue;
+  freeBtn.classList.toggle('active', freeOnly);
+}
+
+async function doSearch() {
+  const q = qEl.value.trim();
+  if (!q) {
+    syncStateInUrl('', freeOnly);
+    syncNavLinks('', freeOnly);
+    return;
+  }
+  syncStateInUrl(q, freeOnly);
+  syncNavLinks(q, freeOnly);
+  searchBtn.disabled = true;
+  statusEl.textContent = 'Søker…';
+  try {
+    const res = await fetch(`/search/?query=${encodeURIComponent(q)}&limit=1000&min_match_pct=0&free_only=${freeOnly}`);
+    const { pointcloud } = await res.json();
+    if (!pointcloud) { statusEl.textContent = 'Old API – no pointcloud'; return; }
+    buildPoints(pointcloud);
+    legendEl.style.display = 'block';
+    const hits = pointcloud.filter(p => p.match_pct !== null).length;
+    statusEl.textContent = `${hits} treff`;
+  } catch (e) {
+    statusEl.textContent = 'Søkefeil';
+    console.error(e);
+  } finally {
+    searchBtn.disabled = false;
+  }
+}
+
+searchBtn.addEventListener('click', doSearch);
+qEl.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+freeBtn.addEventListener('click', () => {
+  setFreeOnly(!freeOnly);
+  syncStateInUrl(qEl.value.trim(), freeOnly);
+  syncNavLinks(qEl.value.trim(), freeOnly);
+  if (qEl.value.trim()) {
+    doSearch();
+  }
+});
+resetBtn.addEventListener('click', () => {
+  qEl.value = '';
+  syncStateInUrl('', freeOnly);
+  syncNavLinks('', freeOnly);
+  loadPointCloud();
+  legendEl.style.display = 'none';
+});
+
+const initialParams = new URLSearchParams(window.location.search);
+const initialQuery = initialParams.get('q') || '';
+const initialFreeOnly = initialParams.get('free') === '1';
+setFreeOnly(initialFreeOnly);
+qEl.value = initialQuery;
+syncNavLinks(initialQuery, freeOnly);
+if (initialQuery) {
+  doSearch();
+}
+
+// ── Tooltip / hover / click ───────────────────────────────────────────────────
+const pickWorld  = new THREE.Vector3();
+const pickView   = new THREE.Vector3();
+const PICK_PADDING_PX = 4;
+const PICK_MIN_RADIUS_PX = 8;
+const tooltip    = document.getElementById('tooltip');
+const ttImg      = document.getElementById('tt-img');
+const ttTitle    = document.getElementById('tt-title');
+const ttMeta     = document.getElementById('tt-meta');
+const ttMatch    = document.getElementById('tt-match');
+const ttVisit    = document.getElementById('tt-visit');
+const ttClose    = document.getElementById('tt-close');
+
+let hoveredIdx   = -1;
+let pinnedIdx    = -1;      // -1 = not pinned
+let pinnedUrl    = null;
+let pointerInside = false;
+let lastPointerX = 0;
+let lastPointerY = 0;
+
+// Track mousedown position to distinguish click from drag
+let mousedownX = 0, mousedownY = 0;
+const DRAG_THRESHOLD = 5; // px
+
+function pickPointAt(clientX, clientY) {
+  if (!points || !geometry) return -1;
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  const positions = geometry.getAttribute('position');
+  const sizes = geometry.getAttribute('size');
+  let bestIdx = -1;
+  let bestDistSq = Infinity;
+
+  camera.updateMatrixWorld();
+  points.updateMatrixWorld();
+
+  for (let i = 0; i < positions.count; i++) {
+    pickWorld.fromBufferAttribute(positions, i).applyMatrix4(points.matrixWorld);
+    pickView.copy(pickWorld).applyMatrix4(camera.matrixWorldInverse);
+
+    if (pickView.z >= -camera.near || pickView.z <= -camera.far) continue;
+
+    pickWorld.project(camera);
+    if (pickWorld.x < -1 || pickWorld.x > 1 || pickWorld.y < -1 || pickWorld.y > 1 || pickWorld.z < -1 || pickWorld.z > 1) {
+      continue;
+    }
+
+    const screenX = (pickWorld.x * 0.5 + 0.5) * rect.width + rect.left;
+    const screenY = (-pickWorld.y * 0.5 + 0.5) * rect.height + rect.top;
+    const dx = clientX - screenX;
+    const dy = clientY - screenY;
+    const distSq = dx * dx + dy * dy;
+
+    // Match the shader's perspective-scaled gl_PointSize, converted back to CSS pixels.
+    const pointDiameterPx = sizes.getX(i) * (300 / -pickView.z);
+    const pickRadiusPx = Math.max(PICK_MIN_RADIUS_PX, pointDiameterPx * 0.5 + PICK_PADDING_PX);
+
+    if (distSq <= pickRadiusPx * pickRadiusPx && distSq < bestDistSq) {
+      bestDistSq = distSq;
+      bestIdx = i;
+    }
+  }
+
+  return bestIdx;
+}
+
+renderer.domElement.addEventListener('mousedown', e => {
+  mousedownX = e.clientX;
+  mousedownY = e.clientY;
+});
+
+// Darker variants of the point colors for readable text on white tooltip
+const TOOLTIP_MATCH_COLORS = [
+  { thresh: 0.90, hex: '#007a4d' },
+  { thresh: 0.75, hex: '#5a7a00' },
+  { thresh: 0.60, hex: '#a07800' },
+  { thresh: 0.40, hex: '#c04010' },
+];
+
+function matchTextColor(matchPct) {
+  if (matchPct === null || matchPct === undefined) return '#888';
+  const p = matchPct / 100;
+  for (const { thresh, hex } of TOOLTIP_MATCH_COLORS) {
+    if (p >= thresh) return hex;
+  }
+  return TOOLTIP_MATCH_COLORS[TOOLTIP_MATCH_COLORS.length - 1].hex;
+}
+
+function populateTooltip(m) {
+  ttImg.src   = m.image_src || '';
+  ttImg.style.display = m.image_src ? 'block' : 'none';
+  ttTitle.textContent = m.title || '—';
+  ttMeta.textContent  = m.price === 0 ? 'Gis bort' : m.price != null ? `${m.price} kr` : '';
+  if (m.match_pct !== null && m.match_pct !== undefined) {
+    ttMatch.textContent = `${m.match_pct}% match`;
+    ttMatch.style.color = matchTextColor(m.match_pct);
+  } else {
+    ttMatch.textContent = '';
+  }
+}
+
+function positionTooltip(clientX, clientY) {
+  const tx = Math.min(clientX + 16, innerWidth  - 310);
+  const ty = Math.min(clientY + 16, innerHeight - 300);
+  tooltip.style.left = tx + 'px';
+  tooltip.style.top  = ty + 'px';
+}
+
+function unpin() {
+  pinnedIdx = -1;
+  pinnedUrl = null;
+  clearHoveredColor();
+  tooltip.classList.remove('pinned');
+  ttVisit.style.display = 'none';
+  ttClose.style.display = 'none';
+  tooltip.style.display = 'none';
+}
+
+function setPointColor(idx, color) {
+  if (!geometry || idx < 0) return;
+  const colors = geometry.getAttribute('color');
+  colors.setXYZ(idx, color.r, color.g, color.b);
+  colors.needsUpdate = true;
+}
+
+function clearHoveredColor() {
+  if (hoveredIdx < 0) return;
+  const restoredColor = matchColor(pointsMeta[hoveredIdx]?.match_pct);
+  setPointColor(hoveredIdx, restoredColor);
+  hoveredIdx = -1;
+}
+
+function setHoveredColor(idx) {
+  if (idx === hoveredIdx) return;
+  clearHoveredColor();
+  setPointColor(idx, HOVER_COLOR);
+  hoveredIdx = idx;
+}
+
+ttClose.addEventListener('click', unpin);
+
+ttVisit.addEventListener('click', () => {
+  if (pinnedUrl) window.open(pinnedUrl, '_blank');
+});
+
+function updateHoverAt(clientX, clientY) {
+  // Don't update hover while pinned
+  if (pinnedIdx !== -1) {
+    clearHoveredColor();
+    return;
+  }
+
+  if (!points) return;
+  const idx = pickPointAt(clientX, clientY);
+
+  if (idx >= 0) {
+    if (idx !== hoveredIdx) {
+      setHoveredColor(idx);
+      populateTooltip(pointsMeta[idx]);
+      tooltip.style.display = 'block';
+    }
+    positionTooltip(clientX, clientY);
+  } else {
+    clearHoveredColor();
+    tooltip.style.display = 'none';
+  }
+
+  renderer.domElement.style.cursor = hoveredIdx >= 0 ? 'pointer' : 'default';
+}
+
+renderer.domElement.addEventListener('mousemove', e => {
+  pointerInside = true;
+  lastPointerX = e.clientX;
+  lastPointerY = e.clientY;
+  updateHoverAt(e.clientX, e.clientY);
+});
+
+renderer.domElement.addEventListener('mouseleave', () => {
+  pointerInside = false;
+  if (pinnedIdx === -1) {
+    clearHoveredColor();
+    tooltip.style.display = 'none';
+  }
+  renderer.domElement.style.cursor = 'default';
+});
+
+renderer.domElement.addEventListener('click', e => {
+  // Ignore if this was actually a drag
+  const dx = e.clientX - mousedownX;
+  const dy = e.clientY - mousedownY;
+  if (Math.sqrt(dx*dx + dy*dy) > DRAG_THRESHOLD) return;
+
+  // Fresh pick — don't trust hoveredIdx which may be stale while pinned
+  const hitIdx = pickPointAt(e.clientX, e.clientY);
+
+  // Clicking empty space always unpins
+  if (hitIdx < 0) { unpin(); return; }
+
+  // Clicking a point pins the tooltip
+  const m = pointsMeta[hitIdx];
+  pinnedIdx = hitIdx;
+  pinnedUrl = m.url || null;
+  clearHoveredColor();
+  populateTooltip(m);
+  positionTooltip(e.clientX, e.clientY);
+  tooltip.classList.add('pinned');
+  tooltip.style.display = 'block';
+  ttVisit.style.display = m.url ? 'block' : 'none';
+  ttClose.style.display = 'block';
+  renderer.domElement.style.cursor = 'default';
+});
+
+// ── Render loop ───────────────────────────────────────────────────────────────
+(function animate() {
+  requestAnimationFrame(animate);
+  const cameraChanged = controls.update();
+  if (pointerInside && pinnedIdx === -1 && cameraChanged) {
+    updateHoverAt(lastPointerX, lastPointerY);
+  }
+  renderer.render(scene, camera);
+})();
+</script>
+</body>
+</html>

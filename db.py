@@ -138,6 +138,44 @@ def insert_listing_images(
     return len(rows)
 
 
+def get_all_embeddings_with_metadata() -> list[dict]:
+    """Return one row per listing (best image embedding) with metadata."""
+    with pool.connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """
+                WITH best AS (
+                    SELECT DISTINCT ON (li.listing_id)
+                        li.listing_id,
+                        li.embedding,
+                        li.image_url,
+                        li.local_path
+                    FROM listing_images li
+                    WHERE li.embedding IS NOT NULL
+                    ORDER BY li.listing_id, li.id
+                )
+                SELECT
+                    l.id,
+                    l.title,
+                    l.price,
+                    l.url,
+                    b.image_url,
+                    b.local_path,
+                    b.embedding
+                FROM best b
+                JOIN listings l ON l.id = b.listing_id
+                WHERE l.is_stale = FALSE
+                ORDER BY l.id
+                """
+            )
+            rows = cur.fetchall()
+            # Convert pgvector embedding to plain Python list for JSON serialisation
+            for row in rows:
+                if row["embedding"] is not None:
+                    row["embedding"] = list(row["embedding"])
+            return rows
+
+
 def recreate_schema() -> None:
     """Drop and recreate tables from schema.sql."""
     schema_path = Path(__file__).with_name("schema.sql")

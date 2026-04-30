@@ -17,8 +17,39 @@ from tqdm import tqdm
 
 URL = "https://www.finn.no/map/podium-resource/content/api/search/recommerce/SEARCH_ID_BAP_COMMON"
 ROWS = 300
-SUB_CATEGORY = "1.78.5196"
-AREA_BBOX = "10.4155815206,59.6841435864,11.0874753077,60.1184878011"
+#LOCATION="0.20061" # Oslo
+LOCATIONS = [ # Places in Oslo
+    "1.20061.20528",
+    "1.20061.20507",
+    "1.20061.20519",
+    "1.20061.20515",
+    "1.20061.20524",
+    "1.20061.20512",
+    "1.20061.20529",
+    "1.20061.20527",
+    "1.20061.20511",
+    "1.20061.20523",
+    "1.20061.20522",
+    "1.20061.20518",
+    "1.20061.20520",
+    "1.20061.20514",
+    "1.20061.20516",
+    "1.20061.20526",
+    "1.20061.20532",
+    "1.20061.20510",
+    "1.20061.20513",
+    "1.20061.20530",
+    "1.20061.20509",
+    "1.20061.20525",
+    "1.20061.20517",
+    "1.20061.20533",
+    "1.20061.20508",
+    "1.20061.20531",
+    "1.20061.20521",
+]
+CATEGORY="0.78" # Møbler og interiør
+SUB_CATEGORY = "1.78.5196" # Bord og stoler
+#AREA_BBOX = "10.4155815206,59.6841435864,11.0874753077,60.1184878011"
 IMAGE_DIR = "images"
 MAX_IMAGES_PER_LISTING = 2
 DOWNLOAD_WORKERS = int(os.getenv("DOWNLOAD_WORKERS", "4"))
@@ -222,7 +253,7 @@ def main() -> None:
     processed = 0
     new_listings = 0
     stop_paging = False
-    known_result_size: int | None = None
+    estimated_result_size_total = 0
     newest_pass_source_ids: set[str] = set()
     sort_passes = ["NEWEST", "PUBLISHED_ASC"]
     # Track the seen ids and oldest timestamp reached. Because
@@ -235,161 +266,172 @@ def main() -> None:
     dl_pool: ThreadPoolExecutor | None = None
     try:
         dl_pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
-        for pass_idx, sort_key in enumerate(sort_passes):
+        for location_code in LOCATIONS:
             if stop_paging or shutdown.is_set():
                 break
-            pass_seen_first_ids: set[str] = set()
-            reached_middle = False
-            page = 1
-            while page <= 50 and not stop_paging and not shutdown.is_set():
-                params: list[tuple[str, Any]] = [
-                    ("page", page),
-                    ("rows", ROWS),
-                    ("sub_category", SUB_CATEGORY),
-                    ("sort", sort_key),
-                    ("bbox", AREA_BBOX),
-                    ("trade_type", 1),
-                    ("trade_type", 2),
-                ]
-                r = http_get(finn_rate, URL, params=params, timeout=10)
-                if shutdown.is_set():
+            newest_pass_source_ids: set[str] = set()
+            for pass_idx, sort_key in enumerate(sort_passes):
+                if stop_paging or shutdown.is_set():
                     break
-                r.raise_for_status()
-                data = r.json()
-                finn_match_count = (data.get("metadata") or {}).get("result_size", {}).get("match_count")
-                if isinstance(finn_match_count, int) and finn_match_count > 0:
-                    known_result_size = finn_match_count
-                if page == 1 and pass_idx == 0 and args.max_listings is None and known_result_size is not None:
-                    with pbar_lock:
-                        listings_pbar.total = known_result_size
-                        listings_pbar.refresh()
-
-                docs = data.get("docs", [])
-                if not docs:
-                    break
-
-                first_source_id = str(docs[0].get("ad_id") or docs[0].get("id"))
-                if first_source_id in pass_seen_first_ids:
-                    print(
-                        f"Paging stopped: sort={sort_key} page={page} repeated first listing id."
-                    )
-                    break
-                pass_seen_first_ids.add(first_source_id)
-
-                if sort_key == "PUBLISHED_ASC":
-                    current_ids = {str(item.get("ad_id") or item.get("id")) for item in docs}
-                    if current_ids & newest_pass_source_ids:
-                        reached_middle = True
-
-                page_futures = []
-                download_jobs: list[tuple[int, str, list[str]]] = []
-                for item in docs:
+                pass_seen_first_ids: set[str] = set()
+                reached_middle = False
+                page = 1
+                while page <= 50 and not stop_paging and not shutdown.is_set():
+                    params: list[tuple[str, Any]] = [
+                        ("page", page),
+                        ("rows", ROWS),
+                        #("sub_category", SUB_CATEGORY),
+                        ("category", CATEGORY),
+                        ("location", location_code),
+                        ("sort", sort_key),
+                        #("bbox", AREA_BBOX),
+                        ("trade_type", 1),
+                        ("trade_type", 2),
+                    ]
+                    r = http_get(finn_rate, URL, params=params, timeout=10)
                     if shutdown.is_set():
-                        stop_paging = True
                         break
-                    item_ts = item.get("timestamp")
+                    r.raise_for_status()
+                    data = r.json()
+                    finn_match_count = (data.get("metadata") or {}).get("result_size", {}).get("match_count")
                     if (
-                        oldest_seen_timestamp is None
-                        or (item_ts is not None and item_ts < oldest_seen_timestamp)
+                        page == 1
+                        and pass_idx == 0
+                        and args.max_listings is None
+                        and isinstance(finn_match_count, int)
+                        and finn_match_count > 0
                     ):
-                        oldest_seen_timestamp = item_ts
-                    if args.max_listings is not None and processed >= args.max_listings:
+                        estimated_result_size_total += finn_match_count
+                        with pbar_lock:
+                            listings_pbar.total = estimated_result_size_total
+                            listings_pbar.refresh()
+
+                    docs = data.get("docs", [])
+                    if not docs:
+                        break
+
+                    first_source_id = str(docs[0].get("ad_id") or docs[0].get("id"))
+                    if first_source_id in pass_seen_first_ids:
+                        print(
+                            f"Paging stopped: location={location_code} sort={sort_key} page={page} repeated first listing id."
+                        )
+                        break
+                    pass_seen_first_ids.add(first_source_id)
+
+                    if sort_key == "PUBLISHED_ASC":
+                        current_ids = {str(item.get("ad_id") or item.get("id")) for item in docs}
+                        if current_ids & newest_pass_source_ids:
+                            reached_middle = True
+
+                    page_futures = []
+                    download_jobs: list[tuple[int, str, list[str]]] = []
+                    for item in docs:
+                        if shutdown.is_set():
+                            stop_paging = True
+                            break
+                        item_ts = item.get("timestamp")
+                        if (
+                            oldest_seen_timestamp is None
+                            or (item_ts is not None and item_ts < oldest_seen_timestamp)
+                        ):
+                            oldest_seen_timestamp = item_ts
+                        if args.max_listings is not None and processed >= args.max_listings:
+                            stop_paging = True
+                            break
+
+                        source_id = str(item.get("ad_id") or item.get("id"))
+                        if sort_key == "NEWEST":
+                            newest_pass_source_ids.add(source_id)
+                        if seen_source_ids is not None:
+                            seen_source_ids.add(source_id)
+                        title = item.get("heading", "").strip()
+                        price = parse_listing_price(item)
+                        description = item.get("description")
+                        listing_location = item.get("location")
+                        url = item.get("canonical_url")
+                        image_urls = item.get("image_urls") or (
+                            [item["image"]["url"]] if item.get("image", {}).get("url") else []
+                        )
+                        image_urls = image_urls[:MAX_IMAGES_PER_LISTING]
+
+                        processed += 1
+                        with pbar_lock:
+                            listings_pbar.update(1)
+                            listings_pbar.set_postfix_str(
+                                f"loc={location_code} sort={sort_key} new={new_listings} latest={source_id}",
+                                refresh=False,
+                            )
+
+                        listing_state = db.upsert_listing_and_embedding_status(
+                            title=title,
+                            price=price,
+                            description=description,
+                            url=url,
+                            location=listing_location,
+                            source_id=source_id,
+                            source_timestamp=item_ts,
+                        )
+                        if listing_state is None:
+                            continue
+                        listing_id, inserted, has_embeddings = listing_state
+                        should_enqueue_images = False
+                        if not inserted:
+                            if not has_embeddings:
+                                db.delete_listing_images_for_listing(listing_id)
+                                cleanup_listing_files(IMAGE_DIR, source_id)
+                                should_enqueue_images = True
+                        else:
+                            new_listings += 1
+                            should_enqueue_images = True
+
+                        if should_enqueue_images:
+                            if image_urls and listing_id is not None:
+                                download_jobs.append((listing_id, source_id, image_urls))
+
+                    with pbar_lock:
+                        embed_pbar.n = 0
+                        embed_pbar.total = sum(len(image_urls) for _, _, image_urls in download_jobs)
+                        embed_pbar.refresh()
+
+                    for listing_id, source_id, image_urls in download_jobs:
+                        page_futures.append(
+                            dl_pool.submit(
+                                download_and_enqueue,
+                                listing_id,
+                                source_id,
+                                image_urls,
+                                IMAGE_DIR,
+                                embed_queue,
+                                embed_pbar,
+                                pbar_lock,
+                                shutdown,
+                            )
+                        )
+
+                    if shutdown.is_set():
+                        for future in page_futures:
+                            future.cancel()
+                    else:
+                        wait(page_futures)
+
+                    with pbar_lock:
+                        embed_pbar.n = 0
+                        embed_pbar.total = 0
+                        embed_pbar.refresh()
+
+                    if stop_paging or (
+                        args.max_listings is not None and processed >= args.max_listings
+                    ):
                         stop_paging = True
                         break
 
-                    source_id = str(item.get("ad_id") or item.get("id"))
-                    if sort_key == "NEWEST":
-                        newest_pass_source_ids.add(source_id)
-                    if seen_source_ids is not None:
-                        seen_source_ids.add(source_id)
-                    title = item.get("heading", "").strip()
-                    price = parse_listing_price(item)
-                    description = item.get("description")
-                    location = item.get("location")
-                    url = item.get("canonical_url")
-                    image_urls = item.get("image_urls") or (
-                        [item["image"]["url"]] if item.get("image", {}).get("url") else []
-                    )
-                    image_urls = image_urls[:MAX_IMAGES_PER_LISTING]
-
-                    processed += 1
-                    with pbar_lock:
-                        listings_pbar.update(1)
-                        listings_pbar.set_postfix_str(
-                            f"sort={sort_key} new={new_listings} latest={source_id}",
-                            refresh=False,
+                    if reached_middle:
+                        print(
+                            f"Reverse pass reached overlap with NEWEST at location={location_code} sort={sort_key} page={page}; stopping pass."
                         )
+                        break
 
-                    listing_state = db.upsert_listing_and_embedding_status(
-                        title=title,
-                        price=price,
-                        description=description,
-                        url=url,
-                        location=location,
-                        source_id=source_id,
-                        source_timestamp=item_ts,
-                    )
-                    if listing_state is None:
-                        continue
-                    listing_id, inserted, has_embeddings = listing_state
-                    should_enqueue_images = False
-                    if not inserted:
-                        if not has_embeddings:
-                            db.delete_listing_images_for_listing(listing_id)
-                            cleanup_listing_files(IMAGE_DIR, source_id)
-                            should_enqueue_images = True
-                    else:
-                        new_listings += 1
-                        should_enqueue_images = True
-
-                    if should_enqueue_images:
-                        if image_urls and listing_id is not None:
-                            download_jobs.append((listing_id, source_id, image_urls))
-
-                with pbar_lock:
-                    embed_pbar.n = 0
-                    embed_pbar.total = sum(len(image_urls) for _, _, image_urls in download_jobs)
-                    embed_pbar.refresh()
-
-                for listing_id, source_id, image_urls in download_jobs:
-                    page_futures.append(
-                        dl_pool.submit(
-                            download_and_enqueue,
-                            listing_id,
-                            source_id,
-                            image_urls,
-                            IMAGE_DIR,
-                            embed_queue,
-                            embed_pbar,
-                            pbar_lock,
-                            shutdown,
-                        )
-                    )
-
-                if shutdown.is_set():
-                    for future in page_futures:
-                        future.cancel()
-                else:
-                    wait(page_futures)
-
-                with pbar_lock:
-                    embed_pbar.n = 0
-                    embed_pbar.total = 0
-                    embed_pbar.refresh()
-
-                if stop_paging or (
-                    args.max_listings is not None and processed >= args.max_listings
-                ):
-                    stop_paging = True
-                    break
-
-                if reached_middle:
-                    print(
-                        f"Reverse pass reached overlap with NEWEST at sort={sort_key} page={page}; stopping pass."
-                    )
-                    break
-
-                page += 1
+                    page += 1
 
     except KeyboardInterrupt:
         interrupted = True

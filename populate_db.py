@@ -484,7 +484,9 @@ def embed_worker(
         _profile.metadata.update({
             "preprocess_workers": embedder.PREPROCESS_WORKERS,
             "model_id": embedder.model_id,
-            "coreml_compute_units": os.getenv("BEDREFIN_COREML_COMPUTE_UNITS", "ALL"),
+            "backend": getattr(embedder, "BACKEND", "unknown"),
+            "device": getattr(embedder, "device", None),
+            "coreml_compute_units": getattr(embedder, "compute_units", None),
         })
 
     pending_items: list[tuple[int, str, str]] = []

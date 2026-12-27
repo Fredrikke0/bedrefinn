@@ -17,6 +17,13 @@ else
     exit 1
 fi
 
+if [ "$(uname -s)" = "Darwin" ] && [ "$container_runtime" = "podman" ]; then
+    if ! podman machine inspect >/dev/null 2>&1; then
+        podman machine init
+    fi
+    podman machine start >/dev/null 2>&1 || true
+fi
+
 if "$container_runtime" container inspect bedrefinn-db >/dev/null 2>&1; then
     "$container_runtime" start bedrefinn-db
 else
@@ -52,6 +59,12 @@ description = "Serve the API and frontend at http://127.0.0.1:8001"
 raw = true
 raw_args = true
 run = "uv run uvicorn main:app --reload --port 8001"
+
+[tasks."run:reembed"]
+description = "Re-embed saved images with the current model and backend"
+raw = true
+raw_args = true
+run = "uv run python populate_db.py --reembed-only"
 
 [tasks."benchmark:create"]
 description = "Copy 1000 listings and their images into an isolated test database"

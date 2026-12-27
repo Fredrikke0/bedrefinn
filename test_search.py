@@ -807,7 +807,12 @@ class TextEmbeddingTests(unittest.TestCase):
         )
         module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {"coremltools": coreml}):
-            with patch.dict(os.environ, {"BEDREFIN_MODEL_ID": "test-model", "BEDREFIN_COREML_COMPUTE_UNITS": "ALL"}):
+            sys.modules.pop("embedder_coreml", None)
+            with patch.dict(os.environ, {
+                "BEDREFIN_MODEL_ID": "test-model",
+                "BEDREFIN_COREML_COMPUTE_UNITS": "ALL",
+                "BEDREFIN_BACKEND": "coreml",
+            }):
                 with patch.object(image_preprocessing, "load_processor", return_value=processor):
                     spec.loader.exec_module(module)
         for text in ("stol", "wooden chair " * 100):

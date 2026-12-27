@@ -32,5 +32,19 @@ CREATE TABLE IF NOT EXISTS listing_images (
     embedding vector
 );
 
+-- Migrate databases created with the old typed embedding column / HNSW index.
+DROP INDEX IF EXISTS listing_images_embedding_idx;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'listing_images'::regclass
+          AND attname = 'embedding'
+          AND atttypmod <> -1
+    ) THEN
+        ALTER TABLE listing_images ALTER COLUMN embedding TYPE vector;
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS listing_images_listing_id_idx
 ON listing_images (listing_id);

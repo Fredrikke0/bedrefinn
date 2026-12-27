@@ -8,9 +8,8 @@ from fastapi.responses import FileResponse
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.pool.open()
     try:
-        db.pool.wait()
+        db.open_pool_or_raise()
         db.ensure_schema()
         yield
     finally:

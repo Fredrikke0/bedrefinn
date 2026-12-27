@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import numpy as np
 from collections.abc import Sequence
-from psycopg import Connection, sql
+from psycopg import Connection, OperationalError, sql
 from embedder import MATCH_THRESHOLD
 
 load_dotenv()
@@ -18,6 +18,18 @@ pool = ConnectionPool(
     max_size=10,
     open=False
 )
+
+
+def open_pool_or_raise() -> None:
+    """Open pool and fail fast with a readable connectivity error."""
+    try:
+        pool.open()
+        pool.wait()
+    except OperationalError as e:
+        raise RuntimeError(
+            "Database unavailable. Verify PostgreSQL is running and DATABASE_URL is correct."
+        ) from e
+
 
 def get_all_listings():
     with pool.connection() as conn:

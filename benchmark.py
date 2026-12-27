@@ -144,6 +144,8 @@ def run_benchmark(
 
         embed_batch = embedder.embed_prepared_images
         if coreml_batch_size != 32:
+            if getattr(embedder, "device", None) != "coreml":
+                raise ValueError("Core ML batch size is only supported with the Core ML backend")
             native_model = embedder._load_model(f"vision_{coreml_batch_size}.mlpackage")
 
             def embed_batch(pixel_values):

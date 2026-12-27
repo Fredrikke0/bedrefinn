@@ -7,9 +7,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from dotenv import load_dotenv
-from transformers import AutoModel
 
 import image_preprocessing
+from model_loading import load_model
 
 load_dotenv()
 
@@ -36,7 +36,7 @@ elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_
 else:
     device = "cpu"
 
-model = AutoModel.from_pretrained(model_id)
+model = load_model(model_id)
 processor = image_preprocessing.load_processor(model_id)
 model.eval()
 model = model.to(device)

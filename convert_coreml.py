@@ -6,7 +6,8 @@ import coremltools as ct
 import numpy as np
 import torch
 from dotenv import load_dotenv
-from transformers import AutoModel
+
+from model_loading import load_model
 
 
 class PoolingHead(torch.nn.Module):
@@ -81,7 +82,7 @@ def main() -> None:
             "BEDREFIN_COREML_DIR",
             str(Path(__file__).resolve().parent / "benchmark_data" / model_directory_name),
         ))
-    source = AutoModel.from_pretrained(model_id, attn_implementation="eager").eval()
+    source = load_model(model_id, attn_implementation="eager").eval()
     size = source.config.vision_config.image_size
     if args.text:
         encoder = TextEncoder(source.text_model).eval()

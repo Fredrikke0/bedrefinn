@@ -47,20 +47,6 @@ mise setup
 (or starts it if it already exists), and applies `schema.sql` without deleting
 data.
 
-### Models
-
-On macOS, Core ML is used automatically when converted models are present.
-Convert them once:
-
-```sh
-uv run python convert_coreml.py --batch-size 1
-uv run python convert_coreml.py --batch-size 32
-uv run python convert_coreml.py --text
-```
-
-On Linux, the PyTorch backend is used automatically; no conversion is needed.
-On macOS without converted models, the PyTorch backend is used as a fallback.
-Force a backend with `BEDREFIN_BACKEND=coreml` or `BEDREFIN_BACKEND=torch`.
 
 ## Run
 
@@ -71,7 +57,7 @@ mise run:download
 ```
 
 Press Ctrl+C to stop and wait for pending images to finish processing. Then start
-the site:
+the site (this also starts the Postgres container if it is not running):
 
 ```sh
 mise run:site

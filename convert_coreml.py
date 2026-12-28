@@ -1,5 +1,6 @@
 import argparse
 import os
+import shutil
 from pathlib import Path
 
 import coremltools as ct
@@ -74,6 +75,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--text", action="store_true")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--force", action="store_true", help="overwrite existing converted models")
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("batch size must be positive")
@@ -82,6 +84,13 @@ def main() -> None:
             "BEDREFIN_COREML_DIR",
             str(Path(__file__).resolve().parent / "benchmark_data" / model_directory_name),
         ))
+    filename = "text_1.mlpackage" if args.text else f"vision_{args.batch_size}.mlpackage"
+    destination = args.output_dir / filename
+    if destination.exists():
+        if not args.force:
+            print(f"Skipping existing {destination}", flush=True)
+            return
+        shutil.rmtree(destination)
     source = load_model(model_id, attn_implementation="eager").eval()
     size = source.config.vision_config.image_size
     if args.text:
@@ -89,13 +98,11 @@ def main() -> None:
         example = torch.zeros(1, source.config.text_config.max_position_embeddings, dtype=torch.long)
         input_name = "input_ids"
         input_dtype = np.int32
-        filename = "text_1.mlpackage"
     else:
         encoder = VisionEncoder(source.vision_model).eval()
         example = torch.zeros(args.batch_size, 3, size, size)
         input_name = "pixel_values"
         input_dtype = np.float32
-        filename = f"vision_{args.batch_size}.mlpackage"
     with torch.no_grad():
         reference = (source.text_model(input_ids=example).pooler_output.numpy()
                      if args.text else encoder(example).numpy())
@@ -120,9 +127,6 @@ def main() -> None:
         converted.user_defined_metadata["logit_scale"] = str(source.logit_scale.exp().item())
         converted.user_defined_metadata["logit_bias"] = str(source.logit_bias.item())
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    destination = args.output_dir / filename
-    if destination.exists():
-        raise FileExistsError(destination)
     converted.save(str(destination))
     print(f"Saved {destination}", flush=True)
     actual = converted.predict({input_name: example.numpy().astype(input_dtype)})["embeddings"]

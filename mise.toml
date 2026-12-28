@@ -1,12 +1,11 @@
 [env]
 DATABASE_URL = "{{ get_env(name='DATABASE_URL', default='postgresql://postgres:dev@localhost:5432/bedrefinn') }}"
 
-[tasks.setup]
-description = "Install dependencies, start Postgres, and apply the schema without deleting data"
+[tasks."db:start"]
+description = "Start the bedrefinn-db Postgres container, creating it if needed"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-uv sync
 
 if command -v podman >/dev/null 2>&1; then
     container_runtime=podman
@@ -33,6 +32,15 @@ else
         -p 5432:5432 \
         pgvector/pgvector:pg18-trixie
 fi
+'''
+
+[tasks.setup]
+description = "Install dependencies, start Postgres, apply the schema, and convert Core ML models on macOS"
+depends = ["db:start"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+uv sync
 
 uv run python - <<'PY'
 import os
@@ -46,22 +54,41 @@ with ConnectionPool(os.environ["DATABASE_URL"], min_size=1, max_size=1,
         conn.execute(Path("schema.sql").read_text(encoding="utf-8"))
 print("Database ready; existing listings and images preserved.")
 PY
+
+if [ "$(uname -s)" = "Darwin" ]; then
+    uv run python convert_coreml.py --batch-size 1
+    uv run python convert_coreml.py --batch-size 32
+    uv run python convert_coreml.py --text
+fi
+'''
+
+[tasks."models:convert"]
+description = "Convert SigLIP2 models to Core ML for the macOS backend; existing models are skipped"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+uv run python convert_coreml.py --batch-size 1
+uv run python convert_coreml.py --batch-size 32
+uv run python convert_coreml.py --text
 '''
 
 [tasks."run:download"]
 description = "Scrape FINN and embed images; accepts populate_db.py flags"
+depends = ["db:start"]
 raw = true
 raw_args = true
 run = "uv run python populate_db.py"
 
 [tasks."run:site"]
 description = "Serve the API and frontend at http://127.0.0.1:8001"
+depends = ["db:start"]
 raw = true
 raw_args = true
 run = "uv run uvicorn main:app --reload --port 8001"
 
 [tasks."run:reembed"]
 description = "Re-embed saved images with the current model and backend"
+depends = ["db:start"]
 raw = true
 raw_args = true
 run = "uv run python populate_db.py --reembed-only"

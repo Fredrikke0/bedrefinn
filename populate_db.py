@@ -225,6 +225,20 @@ class DownloadScheduler:
         self.pending.clear()
 
 
+class DownloadErrorCounter:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._count = 0
+
+    def increment(self) -> None:
+        with self._lock:
+            self._count += 1
+
+    def snapshot(self) -> int:
+        with self._lock:
+            return self._count
+
+
 class RateLimiter:
     """Serialize HTTP calls with a minimum interval between requests."""
 
@@ -411,6 +425,7 @@ def download_and_enqueue(
     embed_pbar: tqdm | None,
     pbar_lock: threading.Lock,
     shutdown: threading.Event,
+    error_counter: DownloadErrorCounter | None = None,
 ) -> None:
     for idx, image_url in enumerate(image_urls):
         if shutdown.is_set():
@@ -428,9 +443,10 @@ def download_and_enqueue(
             profile_count("downloaded_images")
             profile_count("downloaded_bytes", len(content))
             profile_call("download_queue_put_wait", embed_queue.put, (listing_id, image_url, local_path))
-        except Exception as e:
+        except Exception:
             profile_count("download_errors")
-            tqdm.write(f"Error downloading image {image_url}: {e}", file=sys.stderr)
+            if error_counter is not None:
+                error_counter.increment()
         finally:
             if embed_pbar is not None:
                 with pbar_lock:
@@ -709,7 +725,6 @@ def run_ingestion(args) -> None:
     except Exception:
         db.pool.close()
         raise
-    print(f"Scanning {len(categories)} subcategories; kitchenware and decorations excluded.")
     embed_queue: queue.Queue = queue.Queue(maxsize=EMBED_QUEUE_SIZE)
     pbar_lock = threading.Lock()
     listings_total = args.max_listings
@@ -740,13 +755,17 @@ def run_ingestion(args) -> None:
     try:
         dl_pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
         downloads = DownloadScheduler(dl_pool, DOWNLOAD_MAX_PENDING, shutdown)
-        for category in categories:
+        for category_index, category in enumerate(categories, start=1):
             if stop_paging or shutdown.is_set():
                 break
             category_id = category["value"]
+            download_errors = DownloadErrorCounter()
             seen_source_ids: set[str] = set()
             oldest_seen_timestamp: int | None = None
-            tqdm.write(f"Scanning {category['display_name']} ({category_id})", file=sys.stderr)
+            tqdm.write(
+                f"{category_index}/{len(categories)} {category['display_name']} ({category_id})",
+                file=sys.stderr,
+            )
             for sort_key, docs in iter_category_pages(finn_rate, category_id, shutdown):
                 for item in docs:
                     if shutdown.is_set():
@@ -816,6 +835,7 @@ def run_ingestion(args) -> None:
                             embed_pbar,
                             pbar_lock,
                             shutdown,
+                            download_errors,
                         )
 
                 if getattr(args, "download_page_barrier", False):
@@ -835,6 +855,10 @@ def run_ingestion(args) -> None:
                     stop_paging = True
                     break
 
+            tqdm.write(
+                f"Image download errors ({category_id}): {download_errors.snapshot()}",
+                file=sys.stderr,
+            )
             if not stop_paging and not shutdown.is_set():
                 completed_scans.append((category_id, seen_source_ids, oldest_seen_timestamp))
 

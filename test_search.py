@@ -1114,11 +1114,12 @@ class CategoryIngestionTests(unittest.TestCase):
 
 
 class ProgressOutputTests(unittest.TestCase):
-    def test_concurrent_download_errors_do_not_interrupt_bars(self):
+    def test_concurrent_download_errors_are_counted_without_interrupting_bars(self):
         console = StringIO()
         stdout = StringIO()
         session = Mock()
         session.get.side_effect = populate_db.requests.ReadTimeout("timed out")
+        counter = populate_db.DownloadErrorCounter()
         with patch.object(populate_db, "get_thread_session", return_value=session):
             with patch.object(sys, "stderr", console), redirect_stdout(stdout):
                 with (
@@ -1131,7 +1132,7 @@ class ProgressOutputTests(unittest.TestCase):
                     workers = [threading.Thread(
                         target=populate_db.download_and_enqueue,
                         args=(1, "source", ["url"], "images", queue.Queue(),
-                              downloads, lock, threading.Event()),
+                              downloads, lock, threading.Event(), counter),
                     ) for _ in range(4)]
                     for worker in workers:
                         worker.start()
@@ -1140,10 +1141,8 @@ class ProgressOutputTests(unittest.TestCase):
                     listings.update(4)
                     self.assertEqual(downloads.n, 4)
         self.assertEqual(stdout.getvalue(), "")
-        rendered_lines = console.getvalue().replace("\x1b[A", "").splitlines()
-        self.assertEqual(rendered_lines.count(
-            "Error downloading image url: timed out",
-        ), 4)
+        self.assertEqual(counter.snapshot(), 4)
+        self.assertNotIn("Error downloading", console.getvalue())
 
 
 class EmbeddingPipelineTests(unittest.TestCase):

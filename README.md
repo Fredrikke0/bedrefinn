@@ -1,7 +1,7 @@
 # BedreFINN
 
 Search FINN furniture and interior listings in the Oslo area by text or similar
-images. Kitchenware, tableware, and decorations are excluded.
+images.
 
 ## Setup
 

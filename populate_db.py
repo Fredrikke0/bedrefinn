@@ -751,6 +751,7 @@ def run_ingestion(args) -> None:
     seen_run_ids: set[str] = set()
     completed_scans: list[tuple[str, set[str], int | None]] = []
 
+    download_errors = DownloadErrorCounter()
     dl_pool: ThreadPoolExecutor | None = None
     try:
         dl_pool = ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS)
@@ -759,7 +760,6 @@ def run_ingestion(args) -> None:
             if stop_paging or shutdown.is_set():
                 break
             category_id = category["value"]
-            download_errors = DownloadErrorCounter()
             seen_source_ids: set[str] = set()
             oldest_seen_timestamp: int | None = None
             tqdm.write(
@@ -855,10 +855,6 @@ def run_ingestion(args) -> None:
                     stop_paging = True
                     break
 
-            tqdm.write(
-                f"Image download errors ({category_id}): {download_errors.snapshot()}",
-                file=sys.stderr,
-            )
             if not stop_paging and not shutdown.is_set():
                 completed_scans.append((category_id, seen_source_ids, oldest_seen_timestamp))
 
@@ -889,6 +885,9 @@ def run_ingestion(args) -> None:
                     f"{revived} revived (saw {len(seen_source_ids)} active)."
                 )
         print(f"Listings summary: scanned={processed}, new={new_listings}")
+        download_error_count = download_errors.snapshot()
+        if download_error_count:
+            print(f"Image download errors: {download_error_count}")
         print(
             "Image filter summary: "
             f"blank/solid={blank_or_solid_skipped_count}, "

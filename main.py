@@ -1,10 +1,8 @@
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
-from pathlib import Path
 import db
 import embedder
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 
 
 @asynccontextmanager
@@ -16,22 +14,13 @@ async def lifespan(app: FastAPI):
     finally:
         db.pool.close()
 
-Path("images").mkdir(parents=True, exist_ok=True)
 app = FastAPI(lifespan=lifespan)
-app.mount("/images", StaticFiles(directory="images"), name="images")
-app.mount("/static", StaticFiles(directory="static"), name="static")
-
-
-def image_src_for(local_path: str | None, image_url: str | None) -> str | None:
-    """Serve a local image when present, otherwise fall back to the FINN URL."""
-    if local_path and Path(local_path).is_file():
-        return f"/{local_path.lstrip('/')}"
-    return image_url
-
-
-@app.get("/")
-def read_root():
-    return FileResponse("static/index.html")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/search/")
@@ -74,7 +63,7 @@ def search(
 
     formatted_results = []
     for row in results:
-        image_src = image_src_for(row.get("local_path"), row.get("image_url"))
+        image_src = row.get("image_url")
         similarity = float(row.get("similarity") or 0.0)
         match_score = (
             min(max(similarity, 0.0), 1.0)
@@ -114,7 +103,7 @@ def get_random_image(
     return {
         "image_id": image["image_id"],
         "title": image["title"],
-        "image_src": image_src_for(image.get("local_path"), image.get("image_url")),
+        "image_src": image.get("image_url"),
     }
 
 

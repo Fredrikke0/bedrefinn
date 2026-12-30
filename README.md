@@ -47,14 +47,19 @@ mise run:download
 ```
 
 Press Ctrl+C to stop and wait for pending images to finish processing. Then start
-the site:
+the API:
 
 ```sh
 mise run:site
 ```
 
-Open http://127.0.0.1:8001. Click a result image to find similar listings, and add
-text to refine those matches.
+The API listens on http://127.0.0.1:8001. The frontend lives in
+`billybaba-web/bedrefinn/`; serve that directory with nginx at `/bedrefinn/` and
+proxy `/bedrefinn/api/` to the API. For local development, create
+`billybaba-web/bedrefinn/config.js` containing
+`window.BEDREFINN_API = "http://127.0.0.1:8001";` and serve the frontend with
+any static server. Click a result image to find similar listings, and add text
+to refine those matches.
 
 Setup and normal downloads preserve existing data, except listings that disappear
 from FINN search results are deleted along with their local images. `--clean-run`
@@ -79,14 +84,37 @@ uv run --extra postgres python migrate_postgres_to_sqlite.py
 
 ## Deploy to Hetzner
 
-The server only needs the app and the SQLite database file. Images are served
-from the local `images/` directory when present, and otherwise fall back to the
-FINN image URL stored in the database, so there is no image sync step.
+The API service only needs the app and the SQLite database file. The frontend
+lives in `billybaba-web/bedrefinn/` and is served as a static site. Images are
+served directly from the FINN image URL stored in the database, so there is no
+image sync step.
 
 On the server, install the app with `uv sync --torch-backend=cpu` and run it
 behind a reverse proxy. The SigLIP2 model is downloaded from Hugging Face on
 first start; pre-download it during setup if you want to avoid the startup
 delay.
+
+Minimal nginx routing (adjust the static root to match the existing
+`billybaba-web` setup):
+
+```nginx
+location = /bedrefinn { return 301 /bedrefinn/; }
+location /bedrefinn/ {
+    root /srv/billybaba;
+    try_files $uri $uri/ =404;
+}
+location /bedrefinn/api/ {
+    proxy_pass http://127.0.0.1:8001/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+The frontend uses `window.BEDREFINN_API` if present, otherwise
+`/bedrefinn/api`. A local `billybaba-web/bedrefinn/config.js` can override it
+for development.
 
 For example, a systemd unit named `bedrefinn`:
 
@@ -124,6 +152,6 @@ mise run:reembed
 HETZNER_HOST=root@your-server mise run deploy:db
 ```
 
-If you later want the server to serve images from its own disk, copy the
-`images/` directory to the server; the app will use local files automatically
-when they exist.
+The API returns FINN image URLs directly. If you later want the server to serve
+images from its own disk, add an nginx `/images` route and change the API to
+return local paths.

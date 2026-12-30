@@ -891,19 +891,17 @@ class SearchAPITests(unittest.TestCase):
         self.assertIsNone(response.json()["source_url"])
 
     def test_random_image_uses_filters_and_returns_seed_metadata(self):
-        with TemporaryDirectory() as directory:
-            local_image = Path(directory) / "chair.jpg"
-            local_image.write_bytes(b"image")
-            with patch.object(db, "get_random_image", return_value={
-                "image_id": 11, "title": "Chair", "local_path": str(local_image),
-            }) as sample:
-                response = self.client.get("/random-image/", params=[
-                    ("category_id", "chairs"), ("category_id", "sofas"), ("free_only", "true"),
-                ])
+        with patch.object(db, "get_random_image", return_value={
+            "image_id": 11, "title": "Chair", "local_path": "images/chair.jpg",
+            "image_url": "https://example.com/chair.jpg",
+        }) as sample:
+            response = self.client.get("/random-image/", params=[
+                ("category_id", "chairs"), ("category_id", "sofas"), ("free_only", "true"),
+            ])
         self.assertEqual(response.status_code, 200)
         sample.assert_called_once_with(category_ids=["chairs", "sofas"], free_only=True)
         self.assertEqual(response.json(), {
-            "image_id": 11, "title": "Chair", "image_src": f"/{str(local_image).lstrip('/')}",
+            "image_id": 11, "title": "Chair", "image_src": "https://example.com/chair.jpg",
         })
         self.assertEqual(self.client.get("/search/", params={"image_id": 11}).status_code, 200)
         self.assertIs(self.search.call_args.args[0], self.source)

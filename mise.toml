@@ -44,7 +44,7 @@ raw_args = true
 run = "uv run python populate_db.py"
 
 [tasks."run:site"]
-description = "Serve the API and frontend at http://127.0.0.1:8001"
+description = "Serve the API at http://127.0.0.1:8001"
 raw = true
 raw_args = true
 run = "uv run uvicorn main:app --reload --port 8001"

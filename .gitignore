@@ -13,3 +13,6 @@ wheels/
 images/
 benchmark_data/
 *.dump
+*.db
+*.db-wal
+*.db-shm

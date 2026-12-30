@@ -63,9 +63,7 @@ dependencies = [
     { name = "coremltools" },
     { name = "fastapi", extra = ["standard"] },
     { name = "numpy" },
-    { name = "pgvector" },
     { name = "pillow" },
-    { name = "psycopg", extra = ["binary", "pool"] },
     { name = "python-dotenv" },
     { name = "requests" },
     { name = "torch" },
@@ -73,20 +71,27 @@ dependencies = [
     { name = "transformers" },
 ]
 
+[package.optional-dependencies]
+postgres = [
+    { name = "pgvector" },
+    { name = "psycopg", extra = ["binary", "pool"] },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "coremltools", specifier = ">=9.0" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.170.2" },
     { name = "numpy", specifier = ">=2.6.0" },
-    { name = "pgvector", specifier = ">=0.5.1" },
+    { name = "pgvector", marker = "extra == 'postgres'", specifier = ">=0.5.1" },
     { name = "pillow", specifier = ">=13.0.0" },
-    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.3.11" },
+    { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'postgres'", specifier = ">=3.3.11" },
     { name = "python-dotenv", specifier = ">=1.2.5" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "torch", specifier = ">=2.16.0" },
     { name = "tqdm", specifier = ">=4.70.2" },
     { name = "transformers", specifier = ">=5.27.1" },
 ]
+provides-extras = ["postgres"]
 
 [[package]]
 name = "cattrs"

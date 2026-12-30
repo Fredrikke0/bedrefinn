@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
@@ -88,32 +89,31 @@ def study_lock(directory: Path):
 
 
 def select_items(limit: int):
-    import psycopg
-    from psycopg.rows import dict_row
-    from benchmark import connection_settings
-
-    settings, _ = connection_settings()
-    with psycopg.connect(**settings, row_factory=dict_row) as connection:
-        connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    path = os.getenv("BEDREFINN_DB_PATH", "bedrefinn.db")
+    with sqlite3.connect(path) as connection:
+        connection.row_factory = sqlite3.Row
         rows = connection.execute("""
             WITH photos AS (
-                SELECT DISTINCT ON (listing_id) listing_id, image_url, local_path
+                SELECT listing_id, image_url, local_path
                 FROM listing_images
-                WHERE image_url LIKE 'https://images.finncdn.no/dynamic/default/%%'
+                WHERE image_url LIKE 'https://images.finncdn.no/dynamic/default/%'
                   AND local_path IS NOT NULL
-                ORDER BY listing_id, id
+                  AND id = (
+                      SELECT MIN(li2.id) FROM listing_images li2
+                      WHERE li2.listing_id = listing_images.listing_id
+                  )
             ), candidates AS (
                 SELECT l.id, l.title, l.price, l.url, l.category_id,
                        COALESCE(c.name, 'Unknown') AS category_name,
                        p.image_url, p.local_path,
-                       row_number() OVER (PARTITION BY l.category_id ORDER BY md5(l.id::text)) AS sample_rank
+                       row_number() OVER (PARTITION BY l.category_id ORDER BY l.id) AS sample_rank
                 FROM listings l JOIN photos p ON p.listing_id = l.id
                 LEFT JOIN categories c ON c.id = l.category_id
-            ) SELECT * FROM candidates ORDER BY sample_rank, category_id, id LIMIT %s
+            ) SELECT * FROM candidates ORDER BY sample_rank, category_id, id LIMIT ?
         """, (limit,)).fetchall()
     if len(rows) != limit:
         raise ValueError(f"Requested {limit} listings; only {len(rows)} eligible listings found")
-    return [{key: value for key, value in row.items() if key != "sample_rank"} for row in rows]
+    return [{key: row[key] for key in row.keys() if key != "sample_rank"} for row in rows]
 
 
 def prepare_study(directory: Path, limit: int, workers: int) -> None:

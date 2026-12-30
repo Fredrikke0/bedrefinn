@@ -1,97 +1,241 @@
-from psycopg_pool import ConnectionPool
-from pgvector.psycopg import register_vector
-from psycopg.rows import dict_row
-from dotenv import load_dotenv
+import itertools
+import json
 import os
-from pathlib import Path
-import numpy as np
+import sqlite3
 from collections.abc import Sequence
-from psycopg import Connection, OperationalError, sql
+from contextlib import contextmanager
+from pathlib import Path
+
+import numpy as np
+from dotenv import load_dotenv
+
 from embedder import MATCH_THRESHOLD
 
 load_dotenv()
 
-pool = ConnectionPool(
-    os.getenv("DATABASE_URL"),
-    configure=register_vector,
-    min_size=1,
-    max_size=10,
-    open=False
-)
+DB_PATH = Path(os.getenv("BEDREFINN_DB_PATH", "bedrefinn.db"))
+
+
+class SQLitePool:
+    """Small connection factory with the subset of the old pool API we use."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def open(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+
+    def wait(self, timeout: float | None = None) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    @contextmanager
+    def connection(self):
+        conn = sqlite3.connect(self.path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=30000")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+pool = SQLitePool(DB_PATH)
 
 
 def open_pool_or_raise() -> None:
-    """Open pool and fail fast with a readable connectivity error."""
+    """Open the database and fail fast with a readable connectivity error."""
     try:
         pool.open()
         pool.wait()
-    except OperationalError as e:
+    except (sqlite3.Error, OSError) as e:
         raise RuntimeError(
-            "Database unavailable. Verify PostgreSQL is running and DATABASE_URL is correct."
+            "Database unavailable. Verify BEDREFINN_DB_PATH is correct and writable."
         ) from e
+
+
+def _as_float32(value) -> np.ndarray:
+    if hasattr(value, "to_numpy"):
+        value = value.to_numpy()
+    return np.array(value, dtype=np.float32, copy=True)
+
+
+def _embedding_to_blob(embedding) -> bytes:
+    return _as_float32(embedding).tobytes()
+
+
+def _blob_to_embedding(blob: bytes) -> np.ndarray:
+    return np.frombuffer(blob, dtype=np.float32)
 
 
 def get_all_listings():
     with pool.connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT id, title, price FROM listings ORDER BY created_at DESC")
-            return cur.fetchall()
+        rows = conn.execute(
+            "SELECT id, title, price FROM listings ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
 
 
 def upsert_category(category_id: str, name: str) -> None:
     with pool.connection() as conn:
         conn.execute(
-            "INSERT INTO categories (id, name) VALUES (%s, %s) "
-            "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+            "INSERT INTO categories (id, name) VALUES (?, ?) "
+            "ON CONFLICT (id) DO UPDATE SET name = excluded.name",
             (category_id, name),
         )
 
 
 def get_categories():
     with pool.connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT id, name FROM categories ORDER BY name")
-            return cur.fetchall()
+        rows = conn.execute("SELECT id, name FROM categories ORDER BY name").fetchall()
+        return [dict(row) for row in rows]
 
 
 def get_random_image(category_ids: Sequence[str] | None = None, free_only: bool = False):
+    parameters: list[object] = []
+    filters = ["li.embedding IS NOT NULL"]
+    if category_ids:
+        placeholders = ",".join("?" for _ in category_ids)
+        filters.append(f"l.category_id IN ({placeholders})")
+        parameters.extend(category_ids)
+    if free_only:
+        filters.append("l.price = 0")
     with pool.connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                """
-                WITH seed AS (
-                    SELECT l.id, l.title FROM listings l
-                    WHERE (%s::text[] IS NULL OR l.category_id = ANY(%s))
-                      AND (NOT %s OR l.price = 0)
-                      AND EXISTS (
-                          SELECT 1 FROM listing_images li
-                          WHERE li.listing_id = l.id AND li.embedding IS NOT NULL
-                      )
-                    ORDER BY random() LIMIT 1
-                )
-                SELECT photo.id AS image_id, seed.title, photo.local_path, photo.image_url
-                FROM seed CROSS JOIN LATERAL (
-                    SELECT li.id, li.local_path, li.image_url FROM listing_images li
-                    WHERE li.listing_id = seed.id AND li.embedding IS NOT NULL
-                    ORDER BY random() LIMIT 1
-                ) photo
-                """,
-                (list(category_ids) if category_ids else None,
-                 list(category_ids) if category_ids else None, free_only),
-            )
-            return cur.fetchone()
+        row = conn.execute(
+            f"""
+            SELECT li.id AS image_id, l.title, li.local_path, li.image_url
+            FROM listings l
+            JOIN listing_images li ON li.listing_id = l.id
+            WHERE {' AND '.join(filters)}
+            ORDER BY RANDOM()
+            LIMIT 1
+            """,
+            parameters,
+        ).fetchone()
+        return dict(row) if row is not None else None
 
 
 def get_image_embedding(image_id: int):
     with pool.connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                "SELECT li.listing_id, li.embedding, l.url FROM listing_images li "
-                "JOIN listings l ON l.id = li.listing_id "
-                "WHERE li.id = %s AND li.embedding IS NOT NULL",
-                (image_id,),
+        row = conn.execute(
+            "SELECT li.listing_id, li.embedding, l.url FROM listing_images li "
+            "JOIN listings l ON l.id = li.listing_id "
+            "WHERE li.id = ? AND li.embedding IS NOT NULL",
+            (image_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "listing_id": row["listing_id"],
+            "embedding": _blob_to_embedding(row["embedding"]),
+            "url": row["url"],
+        }
+
+
+class _EmbeddingIndex:
+    def __init__(
+        self,
+        embeddings: np.ndarray,
+        image_ids: np.ndarray,
+        listing_ids: np.ndarray,
+        prices: np.ndarray,
+        category_ids: np.ndarray,
+    ):
+        self.embeddings = embeddings
+        self.image_ids = image_ids
+        self.listing_ids = listing_ids
+        self.prices = prices
+        self.category_ids = category_ids
+
+
+_index: _EmbeddingIndex | None = None
+_index_key: tuple[str, int] | None = None
+
+
+def reset_index() -> None:
+    """Drop the cached vector index; the next search reloads it from SQLite."""
+    global _index, _index_key
+    _index = None
+    _index_key = None
+
+
+def _get_index() -> _EmbeddingIndex:
+    global _index, _index_key
+    key = (str(DB_PATH), id(pool))
+    if _index is not None and _index_key == key:
+        return _index
+    with pool.connection() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM listing_images li "
+            "JOIN listings l ON l.id = li.listing_id "
+            "WHERE li.embedding IS NOT NULL"
+        ).fetchone()[0]
+        if count == 0:
+            index = _EmbeddingIndex(
+                np.empty((0, 0), dtype=np.float32),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=object),
             )
-            return cur.fetchone()
+        else:
+            cursor = conn.execute(
+                "SELECT li.id, li.listing_id, li.embedding, l.price, l.category_id "
+                "FROM listing_images li "
+                "JOIN listings l ON l.id = li.listing_id "
+                "WHERE li.embedding IS NOT NULL"
+            )
+            first = cursor.fetchone()
+            dimension = len(first["embedding"]) // 4
+            embeddings = np.empty((count, dimension), dtype=np.float32)
+            image_ids = np.empty(count, dtype=np.int64)
+            listing_ids = np.empty(count, dtype=np.int64)
+            prices = np.empty(count, dtype=np.int64)
+            category_ids = np.empty(count, dtype=object)
+            for position, row in enumerate(itertools.chain((first,), cursor)):
+                blob = row["embedding"]
+                if len(blob) != dimension * 4:
+                    raise ValueError("Inconsistent embedding dimensions in database")
+                embeddings[position] = np.frombuffer(blob, dtype=np.float32)
+                image_ids[position] = row["id"]
+                listing_ids[position] = row["listing_id"]
+                prices[position] = row["price"] if row["price"] is not None else -1
+                category_ids[position] = row["category_id"]
+            norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+            embeddings /= np.maximum(norms, 1e-12)
+            index = _EmbeddingIndex(embeddings, image_ids, listing_ids, prices, category_ids)
+    _index = index
+    _index_key = key
+    return index
+
+
+def _fetch_image_metadata(image_ids: Sequence[int]) -> dict[int, dict]:
+    if not image_ids:
+        return {}
+    placeholders = ",".join("?" for _ in image_ids)
+    with pool.connection() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT li.id AS image_id, li.listing_id, li.image_url, li.local_path,
+                   l.title, l.price, l.url, l.category_id, c.name AS category_name
+            FROM listing_images li
+            JOIN listings l ON l.id = li.listing_id
+            LEFT JOIN categories c ON c.id = l.category_id
+            WHERE li.id IN ({placeholders})
+            """,
+            list(image_ids),
+        ).fetchall()
+    return {row["image_id"]: dict(row) for row in rows}
 
 
 def search_by_embedding(
@@ -104,61 +248,89 @@ def search_by_embedding(
     category_ids: Sequence[str] | None = None,
 ):
     """Find visual matches, optionally reranking up to 300 listings by text."""
-    parameters = [embedding]
+    if limit <= 0:
+        return []
+    index = _get_index()
+    if index.image_ids.size == 0:
+        return []
+
+    query = _as_float32(embedding).reshape(-1)
+    if query.shape[0] != index.embeddings.shape[1]:
+        raise ValueError("Query embedding dimension does not match database")
+    query /= max(float(np.linalg.norm(query)), 1e-12)
+    scores = index.embeddings @ query
+
+    mask = scores >= min_score
+    if free_only:
+        mask &= index.prices == 0
     if category_ids:
-        parameters.append(list(category_ids))
-    parameters.extend((min_score, 300 if text_embedding is not None else limit))
+        wanted = set(category_ids)
+        mask &= np.fromiter(
+            (category in wanted for category in index.category_ids),
+            dtype=bool,
+            count=index.image_ids.size,
+        )
+    if exclude_listing_id is not None:
+        mask &= index.listing_ids != exclude_listing_id
+    if not mask.any():
+        return []
+
+    candidate_positions = np.flatnonzero(mask)
+    order = candidate_positions[np.argsort(-scores[candidate_positions], kind="stable")]
+    candidate_limit = 300 if text_embedding is not None else limit
+    selected: list[int] = []
+    seen_listings: set[int] = set()
+    for position in order:
+        listing_id = int(index.listing_ids[position])
+        if listing_id in seen_listings:
+            continue
+        seen_listings.add(listing_id)
+        selected.append(int(position))
+        if len(selected) >= candidate_limit:
+            break
+
+    text_scores: list[float] | None = None
     if text_embedding is not None:
-        parameters.extend((text_embedding, limit))
-    with pool.connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(
-                sql.SQL("""
-                WITH distances AS MATERIALIZED (
-                    SELECT li.id AS image_id, li.listing_id,
-                              li.embedding <=> %s AS distance
-                    FROM listing_images li {price_join}
-                          WHERE li.embedding IS NOT NULL {category_filter} {price_filter} {exclude_filter}
-                ), best_images AS (
-                    SELECT DISTINCT ON (listing_id) image_id, listing_id, distance
-                    FROM distances ORDER BY listing_id, distance
-                ), matches AS (
-                    SELECT *, 1 - distance AS similarity FROM best_images
-                    WHERE 1 - distance >= %s
-                    ORDER BY similarity DESC LIMIT %s
-                    )
-                SELECT l.id, li.id AS image_id, l.title, li.image_url, li.local_path, l.price, l.url,
-                      l.category_id, c.name AS category_name, matches.similarity {text_score}
-                FROM matches JOIN listings l ON l.id = matches.listing_id
-                JOIN listing_images li ON li.id = matches.image_id
-                  LEFT JOIN categories c ON c.id = l.category_id
-                ORDER BY {result_order} {result_limit};
-                """).format(
-                    text_score=sql.SQL(
-                        ", 1 - (li.embedding <=> %s) AS text_similarity"
-                        if text_embedding is not None else ""
-                    ),
-                    result_order=sql.SQL(
-                        "text_similarity DESC, matches.similarity DESC, l.id"
-                        if text_embedding is not None else "matches.similarity DESC"
-                    ),
-                    result_limit=sql.SQL("LIMIT %s" if text_embedding is not None else ""),
-                    price_join=sql.SQL(
-                        "JOIN listings eligible ON eligible.id = li.listing_id"
-                        if free_only or category_ids else ""
-                    ),
-                    category_filter=sql.SQL(
-                        "AND eligible.category_id = ANY(%s)" if category_ids else ""
-                    ),
-                    price_filter=sql.SQL("AND eligible.price = 0" if free_only else ""),
-                    exclude_filter=(
-                        sql.SQL("AND li.listing_id <> {}").format(sql.Literal(exclude_listing_id))
-                        if exclude_listing_id is not None else sql.SQL("")
-                    ),
-                ),
-                parameters
-            )
-            return cur.fetchall()
+        text_query = _as_float32(text_embedding).reshape(-1)
+        if text_query.shape[0] != index.embeddings.shape[1]:
+            raise ValueError("Text embedding dimension does not match database")
+        text_query /= max(float(np.linalg.norm(text_query)), 1e-12)
+        raw_text_scores = index.embeddings[selected] @ text_query
+        reranked = sorted(
+            range(len(selected)),
+            key=lambda i: (
+                -float(raw_text_scores[i]),
+                -float(scores[selected[i]]),
+                int(index.listing_ids[selected[i]]),
+            ),
+        )
+        selected = [selected[i] for i in reranked][:limit]
+        text_scores = [float(raw_text_scores[i]) for i in reranked][:limit]
+
+    image_ids = [int(index.image_ids[position]) for position in selected]
+    metadata = _fetch_image_metadata(image_ids)
+    results = []
+    for result_index, (position, image_id) in enumerate(zip(selected, image_ids, strict=True)):
+        row = metadata.get(image_id)
+        if row is None:
+            continue
+        result = {
+            "id": row["listing_id"],
+            "image_id": image_id,
+            "title": row["title"],
+            "image_url": row["image_url"],
+            "local_path": row["local_path"],
+            "price": row["price"],
+            "url": row["url"],
+            "category_id": row["category_id"],
+            "category_name": row["category_name"],
+            "similarity": float(scores[position]),
+        }
+        if text_scores is not None:
+            result["text_similarity"] = text_scores[result_index]
+        results.append(result)
+    return results
+
 
 def upsert_listing_and_embedding_status(
     title: str,
@@ -172,67 +344,41 @@ def upsert_listing_and_embedding_status(
 ) -> tuple[int, bool, bool] | None:
     """Insert listing if new; always return (listing_id, inserted, has_embeddings)."""
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                WITH ins AS (
-                    INSERT INTO listings (
-                        title,
-                        price,
-                        description,
-                        url,
-                        location,
-                        source_id,
-                        source_timestamp
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (source_id) DO NOTHING
-                    RETURNING id
-                )
-                SELECT id, TRUE AS inserted, FALSE AS has_embeddings
-                FROM ins
-                UNION ALL
-                SELECT
-                    l.id,
-                    FALSE AS inserted,
-                    EXISTS(
-                        SELECT 1
-                        FROM listing_images li
-                        WHERE li.listing_id = l.id
-                          AND li.embedding IS NOT NULL
-                        LIMIT 1
-                    ) AS has_embeddings
-                FROM listings l
-                WHERE l.source_id = %s
-                  AND NOT EXISTS (SELECT 1 FROM ins)
-                LIMIT 1
-                """,
-                (
-                    title,
-                    price,
-                    description,
-                    url,
-                    location,
-                    source_id,
-                    source_timestamp,
-                    source_id,
-                ),
+        cursor = conn.execute(
+            """
+            INSERT INTO listings (
+                title, price, description, url, location, source_id, source_timestamp
             )
-            row = cur.fetchone()
-            if row is None:
-                return None
-            if category_id is not None:
-                cur.execute(
-                    "UPDATE listings SET category_id = %s WHERE id = %s",
-                    (category_id, row[0]),
-                )
-            return int(row[0]), bool(row[1]), bool(row[2])
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (source_id) DO NOTHING
+            """,
+            (title, price, description, url, location, source_id, source_timestamp),
+        )
+        inserted = cursor.rowcount > 0
+        row = conn.execute(
+            "SELECT l.id, EXISTS("
+            "SELECT 1 FROM listing_images li "
+            "WHERE li.listing_id = l.id AND li.embedding IS NOT NULL"
+            ") AS has_embeddings FROM listings l WHERE l.source_id = ?",
+            (source_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if category_id is not None:
+            conn.execute(
+                "UPDATE listings SET category_id = ? WHERE id = ?",
+                (category_id, row["id"]),
+            )
+        return int(row["id"]), inserted, bool(row["has_embeddings"])
+
 
 def delete_listing_images_for_listing(listing_id: int) -> int:
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM listing_images WHERE listing_id = %s", (listing_id,))
-            return cur.rowcount
+        cursor = conn.execute(
+            "DELETE FROM listing_images WHERE listing_id = ?", (listing_id,)
+        )
+        return cursor.rowcount
+
 
 def insert_listing_images(
     rows: Sequence[tuple[int, str, str, np.ndarray]],
@@ -241,45 +387,50 @@ def insert_listing_images(
     if not rows:
         return 0
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO listing_images (listing_id, image_url, local_path, embedding) VALUES (%s, %s, %s, %s)",
-                rows,
-            )
+        conn.executemany(
+            "INSERT INTO listing_images (listing_id, image_url, local_path, embedding) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                (listing_id, image_url, local_path, _embedding_to_blob(embedding))
+                for listing_id, image_url, local_path, embedding in rows
+            ],
+        )
     return len(rows)
 
 
-def get_images_for_reembedding(conn: Connection) -> list[tuple[int, str | None]]:
-    with conn.cursor() as cur:
-        cur.execute("SELECT id, local_path FROM listing_images ORDER BY id")
-        return cur.fetchall()
+def get_images_for_reembedding(conn) -> list[tuple[int, str | None]]:
+    rows = conn.execute("SELECT id, local_path FROM listing_images ORDER BY id").fetchall()
+    return [(row[0], row[1]) for row in rows]
 
 
 def update_image_embeddings(
-    conn: Connection,
+    conn,
     rows: Sequence[tuple[np.ndarray, int]],
 ) -> int:
-    with conn.cursor() as cur:
-        cur.executemany(
-            "UPDATE listing_images SET embedding = %s WHERE id = %s", rows
-        )
-        return cur.rowcount
+    before = conn.total_changes
+    conn.executemany(
+        "UPDATE listing_images SET embedding = ? WHERE id = ?",
+        [(_embedding_to_blob(embedding), image_id) for embedding, image_id in rows],
+    )
+    return conn.total_changes - before
 
 
 def recreate_schema() -> None:
     """Drop and recreate tables from schema.sql."""
-    schema_path = Path(__file__).with_name("schema.sql")
-    schema_sql = schema_path.read_text(encoding="utf-8")
+    schema_sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DROP TABLE IF EXISTS listing_images CASCADE")
-            cur.execute("DROP TABLE IF EXISTS listings CASCADE")
-            cur.execute(schema_sql)
+        conn.executescript(
+            "DROP TABLE IF EXISTS listing_images;"
+            "DROP TABLE IF EXISTS listings;"
+            "DROP TABLE IF EXISTS categories;"
+        )
+        conn.executescript(schema_sql)
+    reset_index()
 
 
 def ensure_schema() -> None:
     with pool.connection() as conn:
-        conn.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+        conn.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
 
 
 def mark_stale_listings_since_timestamp(
@@ -299,46 +450,46 @@ def mark_stale_listings_since_timestamp(
 
     Returns (newly_stale_count, revived_count).
     """
-    seen_list = list(seen_source_ids)
+    seen_json = json.dumps(list(seen_source_ids))
     cutoff_operator = ">=" if include_cutoff else ">"
-    category_filter = " AND category_id = %s" if category_id is not None else ""
+    category_filter = " AND category_id = ?" if category_id is not None else ""
     category_parameters = (category_id,) if category_id is not None else ()
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE listings SET is_stale = TRUE, updated_at = NOW() "
-                "WHERE is_stale = FALSE "
-                "AND source_timestamp IS NOT NULL "
-                f"AND source_timestamp {cutoff_operator} %s "
-                "AND NOT (source_id = ANY(%s))" + category_filter,
-                (cutoff_source_timestamp, seen_list) + category_parameters,
-            )
-            newly_stale = cur.rowcount or 0
-            cur.execute(
-                "UPDATE listings SET is_stale = FALSE, updated_at = NOW() "
-                "WHERE is_stale = TRUE AND source_id = ANY(%s)" + category_filter,
-                (seen_list,) + category_parameters,
-            )
-            revived = cur.rowcount or 0
+        cursor = conn.execute(
+            "UPDATE listings SET is_stale = 1, updated_at = CURRENT_TIMESTAMP "
+            "WHERE is_stale = 0 "
+            "AND source_timestamp IS NOT NULL "
+            f"AND source_timestamp {cutoff_operator} ? "
+            "AND source_id NOT IN (SELECT value FROM json_each(?))" + category_filter,
+            (cutoff_source_timestamp, seen_json) + category_parameters,
+        )
+        newly_stale = cursor.rowcount or 0
+        cursor = conn.execute(
+            "UPDATE listings SET is_stale = 0, updated_at = CURRENT_TIMESTAMP "
+            "WHERE is_stale = 1 "
+            "AND source_id IN (SELECT value FROM json_each(?))" + category_filter,
+            (seen_json,) + category_parameters,
+        )
+        revived = cursor.rowcount or 0
     return newly_stale, revived
 
 
 def delete_stale_listings(category_id: str | None = None) -> tuple[int, list[str]]:
     """Delete stale listings and return (deleted_count, local_image_paths)."""
-    category_filter = " AND l.category_id = %s" if category_id is not None else ""
+    category_filter = " AND l.category_id = ?" if category_id is not None else ""
+    delete_category_filter = " AND category_id = ?" if category_id is not None else ""
     parameters = (category_id,) if category_id is not None else ()
     with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT li.local_path FROM listing_images li "
-                "JOIN listings l ON l.id = li.listing_id "
-                "WHERE l.is_stale = TRUE AND li.local_path IS NOT NULL" + category_filter,
-                parameters,
-            )
-            local_paths = [row[0] for row in cur.fetchall()]
-            cur.execute(
-                "DELETE FROM listings l WHERE l.is_stale = TRUE" + category_filter,
-                parameters,
-            )
-            deleted = cur.rowcount or 0
+        rows = conn.execute(
+            "SELECT li.local_path FROM listing_images li "
+            "JOIN listings l ON l.id = li.listing_id "
+            "WHERE l.is_stale = 1 AND li.local_path IS NOT NULL" + category_filter,
+            parameters,
+        ).fetchall()
+        local_paths = [row[0] for row in rows]
+        cursor = conn.execute(
+            "DELETE FROM listings WHERE is_stale = 1" + delete_category_filter,
+            parameters,
+        )
+        deleted = cursor.rowcount or 0
     return deleted, local_paths

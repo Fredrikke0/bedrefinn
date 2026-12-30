@@ -8,12 +8,16 @@ dependencies = [
     "coremltools>=9.0",
     "fastapi[standard]>=0.170.2",
     "numpy>=2.6.0",
-    "pgvector>=0.5.1",
     "pillow>=13.0.0",
-    "psycopg[binary,pool]>=3.3.11",
     "python-dotenv>=1.2.5",
     "requests>=2.34.2",
     "torch>=2.16.0",
     "tqdm>=4.70.2",
     "transformers>=5.27.1",
+]
+
+[project.optional-dependencies]
+postgres = [
+    "pgvector>=0.5.1",
+    "psycopg[binary,pool]>=3.3.11",
 ]

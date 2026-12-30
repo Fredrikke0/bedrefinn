@@ -1,42 +1,8 @@
 [env]
-DATABASE_URL = "{{ get_env(name='DATABASE_URL', default='postgresql://postgres:dev@localhost:5432/bedrefinn') }}"
-
-[tasks."db:start"]
-description = "Start the bedrefinn-db Postgres container, creating it if needed"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-
-if command -v podman >/dev/null 2>&1; then
-    container_runtime=podman
-elif command -v docker >/dev/null 2>&1; then
-    container_runtime=docker
-else
-    printf '%s\n' 'Install Podman or Docker and start its engine first.' >&2
-    exit 1
-fi
-
-if [ "$(uname -s)" = "Darwin" ] && [ "$container_runtime" = "podman" ]; then
-    if ! podman machine inspect >/dev/null 2>&1; then
-        podman machine init
-    fi
-    podman machine start >/dev/null 2>&1 || true
-fi
-
-if "$container_runtime" container inspect bedrefinn-db >/dev/null 2>&1; then
-    "$container_runtime" start bedrefinn-db
-else
-    "$container_runtime" run -d --name bedrefinn-db \
-        -e POSTGRES_PASSWORD=dev \
-        -e POSTGRES_DB=bedrefinn \
-        -p 5432:5432 \
-        pgvector/pgvector:pg18-trixie
-fi
-'''
+BEDREFINN_DB_PATH = "{{ get_env(name='BEDREFINN_DB_PATH', default='bedrefinn.db') }}"
 
 [tasks.setup]
-description = "Install dependencies, start Postgres, apply the schema, and convert Core ML models on macOS"
-depends = ["db:start"]
+description = "Install dependencies, create the SQLite database, and convert Core ML models on macOS"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -44,15 +10,14 @@ uv sync
 
 uv run python - <<'PY'
 import os
+import sqlite3
 from pathlib import Path
-from psycopg_pool import ConnectionPool
 
-with ConnectionPool(os.environ["DATABASE_URL"], min_size=1, max_size=1,
-                    kwargs={"connect_timeout": 5}) as pool:
-    pool.wait(timeout=30)
-    with pool.connection() as conn:
-        conn.execute(Path("schema.sql").read_text(encoding="utf-8"))
-print("Database ready; existing listings and images preserved.")
+path = Path(os.environ.get("BEDREFINN_DB_PATH", "bedrefinn.db"))
+path.parent.mkdir(parents=True, exist_ok=True)
+with sqlite3.connect(path) as conn:
+    conn.executescript(Path("schema.sql").read_text(encoding="utf-8"))
+print(f"Database ready at {path}; existing listings and images preserved.")
 PY
 
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -74,68 +39,68 @@ uv run python convert_coreml.py --text
 
 [tasks."run:download"]
 description = "Scrape FINN and embed images; accepts populate_db.py flags"
-depends = ["db:start"]
 raw = true
 raw_args = true
 run = "uv run python populate_db.py"
 
 [tasks."run:site"]
 description = "Serve the API and frontend at http://127.0.0.1:8001"
-depends = ["db:start"]
 raw = true
 raw_args = true
 run = "uv run uvicorn main:app --reload --port 8001"
 
 [tasks."run:reembed"]
 description = "Re-embed saved images with the current model and backend"
-depends = ["db:start"]
 raw = true
 raw_args = true
 run = "uv run python populate_db.py --reembed-only"
 
 [tasks."deploy:db"]
-description = "Dump the local database and restore it on Hetzner, restarting the site"
-depends = ["db:start"]
+description = "Copy the local SQLite database to Hetzner and restart the site"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 
 : "${HETZNER_HOST:?Set HETZNER_HOST to your SSH target, e.g. root@your-server}"
 
-local_db_container="${LOCAL_DB_CONTAINER:-bedrefinn-db}"
-local_db_name="${LOCAL_DB_NAME:-bedrefinn}"
-local_db_user="${LOCAL_DB_USER:-postgres}"
-remote_db_container="${HETZNER_DB_CONTAINER:-bedrefinn-db}"
-remote_db_name="${HETZNER_DB_NAME:-bedrefinn}"
-remote_db_user="${HETZNER_DB_USER:-postgres}"
+local_db="${BEDREFINN_DB_PATH:-bedrefinn.db}"
+remote_db="${HETZNER_DB_PATH:-/srv/bedrefinn/bedrefinn.db}"
 service="${HETZNER_SERVICE:-bedrefinn}"
 
-if command -v podman >/dev/null 2>&1; then
-    local_runtime=podman
-elif command -v docker >/dev/null 2>&1; then
-    local_runtime=docker
-else
-    printf '%s\n' 'Install Podman or Docker first.' >&2
+if [ ! -f "$local_db" ]; then
+    printf 'Local database not found: %s\n' "$local_db" >&2
     exit 1
 fi
 
-remote_runtime=$(ssh "$HETZNER_HOST" 'if command -v podman >/dev/null 2>&1; then echo podman; elif command -v docker >/dev/null 2>&1; then echo docker; fi')
-if [ -z "$remote_runtime" ]; then
-    printf '%s\n' 'Install Podman or Docker on the server first.' >&2
-    exit 1
-fi
+snapshot=$(mktemp)
+trap 'rm -f "$snapshot"' EXIT
+
+uv run python - "$local_db" "$snapshot" <<'PY'
+import sqlite3
+import sys
+
+source_path, target_path = sys.argv[1], sys.argv[2]
+source = sqlite3.connect(source_path)
+target = sqlite3.connect(target_path)
+try:
+    source.backup(target)
+finally:
+    source.close()
+    target.close()
+PY
 
 restart_service() {
     ssh "$HETZNER_HOST" "systemctl start $service 2>/dev/null || true"
 }
-trap restart_service EXIT
+trap 'rm -f "$snapshot"; restart_service' EXIT
 
 ssh "$HETZNER_HOST" "systemctl stop $service 2>/dev/null || true"
-
-ssh "$HETZNER_HOST" "$remote_runtime exec $remote_db_container dropdb -U $remote_db_user --if-exists --force $remote_db_name && $remote_runtime exec $remote_db_container createdb -U $remote_db_user -O $remote_db_user $remote_db_name"
-
-"$local_runtime" exec "$local_db_container" pg_dump -U "$local_db_user" -Fc "$local_db_name" \
-  | ssh "$HETZNER_HOST" "$remote_runtime exec -i $remote_db_container pg_restore -U $remote_db_user -d $remote_db_name --no-owner --no-privileges --single-transaction"
+ssh "$HETZNER_HOST" "mkdir -p $(dirname "$remote_db")"
+scp "$snapshot" "$HETZNER_HOST:$remote_db.tmp"
+ssh "$HETZNER_HOST" "rm -f $remote_db-wal $remote_db-shm && mv $remote_db.tmp $remote_db"
+if [ -n "${HETZNER_DB_OWNER:-}" ]; then
+    ssh "$HETZNER_HOST" "chown $HETZNER_DB_OWNER $remote_db"
+fi
 '''
 
 [tasks."benchmark:create"]

@@ -17,12 +17,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+import sqlite3
+
 import numpy as np
-import psycopg
 import populate_db
 from fastapi.testclient import TestClient
-from pgvector import Vector
-from pgvector.psycopg import register_vector
 
 
 fake_embedder = types.ModuleType("embedder")
@@ -94,19 +93,15 @@ class RenditionStudyTests(unittest.TestCase):
             study.prepare_study(destination, 2, 2)
             self.assertEqual(fetch.call_count, 2)
 
-    def test_selection_opens_read_only_transaction(self):
-        import benchmark
+    def test_selection_uses_database_connection(self):
         import rendition_comparison as study
 
         connection = Mock()
         connection.execute.return_value.fetchall.return_value = [{"id": 1, "sample_rank": 1}]
-        with patch.object(benchmark, "connection_settings", return_value=({}, {})):
-            with patch.object(psycopg, "connect") as connect:
-                connect.return_value.__enter__.return_value = connection
-                self.assertEqual(study.select_items(1), [{"id": 1}])
-        self.assertEqual(connection.execute.call_args_list[0].args,
-                         ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",))
-        self.assertEqual(connection.execute.call_count, 2)
+        with patch.object(study.sqlite3, "connect") as connect:
+            connect.return_value.__enter__.return_value = connection
+            self.assertEqual(study.select_items(1), [{"id": 1}])
+        self.assertEqual(connection.execute.call_count, 1)
 
     def test_blinded_api_uses_paired_vectors_and_saves_judgments(self):
         import rendition_comparison as study
@@ -346,17 +341,18 @@ class DownloadBenchmarkTests(unittest.TestCase):
             urls = ["https://images.example/one.jpg", "https://images.example/two.jpg"]
             connection = Mock()
             connection.execute.return_value.fetchall.return_value = [(url,) for url in urls]
-            connect = stack.enter_context(patch.object(benchmark.psycopg, "connect"))
+            connect = stack.enter_context(patch.object(benchmark.sqlite3, "connect"))
             connect.return_value.__enter__.return_value = connection
-            stack.enter_context(patch.object(benchmark, "connection_settings", return_value=({}, {})))
+            stack.enter_context(patch.object(
+                benchmark, "connection_settings", return_value=(Path("source.db"), Path("target.db")),
+            ))
             fetch = stack.enter_context(patch.object(populate_db, "fetch_image_bytes", return_value=b"image"))
             stack.enter_context(patch("builtins.print"))
             benchmark.run_download_benchmark(2, 2, output)
             report = json.loads(output.read_text())
             self.assertEqual([row["workers"] for row in report["measurements"]], [4, 8, 8, 4])
             self.assertCountEqual([call.args[0] for call in fetch.call_args_list], urls * 4)
-            self.assertEqual(connection.execute.call_args_list[0].args, ("SET TRANSACTION READ ONLY",))
-            self.assertEqual(connection.execute.call_count, 2)
+            self.assertEqual(connection.execute.call_count, 1)
             self.assertEqual(report["summary"]["4"]["rounds"], 2)
             self.assertEqual(report["summary"]["8"]["download_errors"], 0)
             self.assertEqual(report["measurements"][0]["counters"]["downloaded_bytes"], 10)
@@ -369,9 +365,11 @@ class DownloadBenchmarkTests(unittest.TestCase):
             output = Path(directory) / "downloads.json"
             connection = Mock()
             connection.execute.return_value.fetchall.return_value = [("https://images.example/one.jpg",)]
-            connect = stack.enter_context(patch.object(benchmark.psycopg, "connect"))
+            connect = stack.enter_context(patch.object(benchmark.sqlite3, "connect"))
             connect.return_value.__enter__.return_value = connection
-            stack.enter_context(patch.object(benchmark, "connection_settings", return_value=({}, {})))
+            stack.enter_context(patch.object(
+                benchmark, "connection_settings", return_value=(Path("source.db"), Path("target.db")),
+            ))
             response = populate_db.requests.Response()
             response.status_code = 429
             stack.enter_context(patch.object(populate_db, "fetch_image_bytes", side_effect=populate_db.requests.HTTPError(response=response)))
@@ -869,7 +867,7 @@ class ApplicationLifecycleTests(unittest.TestCase):
 class SearchAPITests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(main.app)
-        self.source = Vector([1, 0])
+        self.source = np.array([1, 0], dtype=np.float32)
         self.image_lookup = patch.object(
             db, "get_image_embedding",
             return_value={"embedding": self.source, "listing_id": 10,
@@ -943,7 +941,7 @@ class SearchAPITests(unittest.TestCase):
         self.assertEqual(options["min_score"], 0.1)
         self.assertEqual(options["exclude_listing_id"], 10)
         np.testing.assert_array_equal(options["text_embedding"], [0, 1])
-        np.testing.assert_array_equal(self.source.to_numpy(), [1, 0])
+        np.testing.assert_array_equal(self.source, [1, 0])
         result = response.json()["results"][0]
         self.assertEqual(result["match_pct"], 80)
         self.assertEqual(result["text_similarity"], 0.3)
@@ -1296,57 +1294,59 @@ class EmbeddingPipelineTests(unittest.TestCase):
                 self.assertIn("missing.png", result[5][0])
                 processor.assert_called_once()
 
-@unittest.skipUnless(os.getenv("BEDREFIN_TEST_DATABASE"), "database tests are opt-in")
 class SearchDatabaseTests(unittest.TestCase):
+    @staticmethod
+    def blob(values):
+        return np.asarray(values, dtype=np.float32).tobytes()
+
     def setUp(self):
-        self.conn = psycopg.connect(os.environ["DATABASE_URL"])
+        self.tempdir = TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.db_path = Path(self.tempdir.name) / "test.db"
+        self.conn = sqlite3.connect(self.db_path)
         self.addCleanup(self.conn.close)
-        register_vector(self.conn)
-        self.conn.execute("CREATE TEMP TABLE categories (id text PRIMARY KEY, name text) ON COMMIT DROP")
-        self.conn.execute("INSERT INTO categories VALUES ('tables', 'Tables'), ('sofas', 'Sofas')")
-        self.conn.execute("""
-            CREATE TEMP TABLE listings (
-            id serial PRIMARY KEY, title text, price integer, url text,
-            description text, location text, source_id text UNIQUE,
-            source_timestamp bigint, is_stale boolean DEFAULT FALSE,
-            updated_at timestamptz DEFAULT NOW(), category_id text REFERENCES categories(id)
-            ) ON COMMIT DROP
-        """)
-        self.conn.execute("""
-            CREATE TEMP TABLE listing_images (
-                id integer PRIMARY KEY, listing_id integer REFERENCES listings(id) ON DELETE CASCADE,
-                embedding vector(2), image_url text, local_path text
-            ) ON COMMIT DROP
-        """)
-        with self.conn.cursor() as cursor:
-            cursor.executemany(
-                "INSERT INTO listings (id, price) VALUES (%s, %s)",
-                [(listing_id, 0 if listing_id % 2 == 0 else 100)
-                 for listing_id in range(1, 307)] + [(1000, 0)],
-            )
-            cursor.executemany(
-                "INSERT INTO listing_images (id, listing_id, embedding) VALUES (%s, %s, %s)",
-                [(listing_id, listing_id, Vector([1, max(listing_id - 2, 0) / 1000]))
-                 for listing_id in range(1, 307)]
-                + [(1000, 1000, Vector([0, 1])), (9000, 2, Vector([0, 1]))],
-            )
-            self.conn.execute("UPDATE listings SET category_id = CASE WHEN id >= 302 THEN 'sofas' ELSE 'tables' END")
-            self.conn.execute("SELECT setval(pg_get_serial_sequence('pg_temp.listings', 'id'), 1000)")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys=ON")
         self.pool_patch = patch.object(db, "pool")
         self.pool = self.pool_patch.start()
         self.addCleanup(self.pool_patch.stop)
         self.pool.connection.side_effect = lambda: nullcontext(self.conn)
+        self.path_patch = patch.object(db, "DB_PATH", self.db_path)
+        self.path_patch.start()
+        self.addCleanup(self.path_patch.stop)
+        db.reset_index()
+        self.addCleanup(db.reset_index)
+        db.ensure_schema()
+        self.conn.execute("INSERT INTO categories VALUES ('tables', 'Tables'), ('sofas', 'Sofas')")
+        self.conn.executemany(
+            "INSERT INTO listings (id, title, price, source_id) VALUES (?, ?, ?, ?)",
+            [(listing_id, f"Listing {listing_id}", 0 if listing_id % 2 == 0 else 100,
+              f"source-{listing_id}")
+             for listing_id in range(1, 307)] + [(1000, "Listing 1000", 0, "source-1000")],
+        )
+        self.conn.executemany(
+            "INSERT INTO listing_images (id, listing_id, image_url, embedding) VALUES (?, ?, ?, ?)",
+            [(listing_id, listing_id, f"https://example.invalid/{listing_id}",
+              self.blob([1, max(listing_id - 2, 0) / 1000]))
+             for listing_id in range(1, 307)]
+            + [(1000, 1000, "https://example.invalid/1000", self.blob([0, 1])),
+               (9000, 2, "https://example.invalid/9000", self.blob([0, 1]))],
+        )
+        self.conn.execute(
+            "UPDATE listings SET category_id = "
+            "CASE WHEN id BETWEEN 302 AND 306 THEN 'sofas' ELSE 'tables' END"
+        )
 
     def search(self, **options):
         return db.search_by_embedding(
-            Vector([1, 0]), exclude_listing_id=1,
+            np.array([1, 0], dtype=np.float32), exclude_listing_id=1,
             text_embedding=np.array([0, 1], dtype=np.float32), **options,
         )
 
     def test_random_image_filters_seed_listing_and_skips_missing_vectors(self):
         self.conn.execute("UPDATE listing_images SET embedding = NULL WHERE listing_id >= 302")
         self.assertIsNone(db.get_random_image(category_ids=["sofas"]))
-        self.conn.execute("UPDATE listing_images SET embedding = %s WHERE id IN (302, 303)", (Vector([1, 0]),))
+        self.conn.execute("UPDATE listing_images SET embedding = ? WHERE id IN (302, 303)", (self.blob([1, 0]),))
         for _ in range(3):
             self.assertEqual(db.get_random_image(category_ids=["sofas"], free_only=True)["image_id"], 302)
         self.assertIsNone(db.get_random_image(category_ids=["unknown"], free_only=True))
@@ -1376,7 +1376,7 @@ class SearchDatabaseTests(unittest.TestCase):
 
     def test_single_vector_search_is_unchanged(self):
         results = db.search_by_embedding(
-            Vector([1, 0]), limit=3, min_score=0.9, exclude_listing_id=1,
+            np.array([1, 0], dtype=np.float32), limit=3, min_score=0.9, exclude_listing_id=1,
         )
         self.assertEqual([row["id"] for row in results], [2, 3, 4])
 
@@ -1393,8 +1393,8 @@ class SearchDatabaseTests(unittest.TestCase):
             "Existing", 100, source_id="existing", source_timestamp=100,
         )
         self.conn.execute(
-            "INSERT INTO listing_images (id, listing_id, embedding) VALUES (10001, %s, %s)",
-            (original[0], Vector([1, 0])),
+            "INSERT INTO listing_images (id, listing_id, image_url, embedding) VALUES (10001, ?, ?, ?)",
+            (original[0], "https://example.invalid/10001", self.blob([1, 0])),
         )
         assigned = db.upsert_listing_and_embedding_status(
             "Existing", 100, source_id="existing", source_timestamp=100, category_id="tables",
@@ -1404,7 +1404,7 @@ class SearchDatabaseTests(unittest.TestCase):
             "Other", 100, source_id="other", source_timestamp=100, category_id="sofas",
         )
         self.assertEqual(db.mark_stale_listings_since_timestamp([], 100, category_id="tables"), (1, 0))
-        self.assertFalse(self.conn.execute("SELECT is_stale FROM listings WHERE id = %s", (other[0],)).fetchone()[0])
+        self.assertFalse(self.conn.execute("SELECT is_stale FROM listings WHERE id = ?", (other[0],)).fetchone()[0])
         self.assertEqual(db.mark_stale_listings_since_timestamp(["existing"], 100, category_id="tables"), (0, 1))
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM listing_images WHERE id = 10001").fetchone()[0], 1)
 
@@ -1413,15 +1413,15 @@ class SearchDatabaseTests(unittest.TestCase):
             "Stale", 100, source_id="stale", source_timestamp=100, category_id="tables",
         )
         self.conn.execute(
-            "INSERT INTO listing_images (id, listing_id, local_path) VALUES (10002, %s, %s)",
-            (stale[0], "images/stale_0.jpg"),
+            "INSERT INTO listing_images (id, listing_id, image_url, local_path) VALUES (10002, ?, ?, ?)",
+            (stale[0], "https://example.invalid/10002", "images/stale_0.jpg"),
         )
         db.mark_stale_listings_since_timestamp([], 100, category_id="tables")
         deleted, paths = db.delete_stale_listings(category_id="tables")
         self.assertEqual(deleted, 1)
         self.assertEqual(paths, ["images/stale_0.jpg"])
         self.assertEqual(
-            self.conn.execute("SELECT COUNT(*) FROM listings WHERE id = %s", (stale[0],)).fetchone()[0], 0,
+            self.conn.execute("SELECT COUNT(*) FROM listings WHERE id = ?", (stale[0],)).fetchone()[0], 0,
         )
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM listing_images WHERE id = 10002").fetchone()[0], 0,

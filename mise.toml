@@ -61,10 +61,10 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${HETZNER_HOST:?Set HETZNER_HOST to your SSH target, e.g. root@your-server}"
+hetzner_host="${HETZNER_HOST:-hetzner}"
 
 local_db="${BEDREFINN_DB_PATH:-bedrefinn.db}"
-remote_db="${HETZNER_DB_PATH:-/srv/bedrefinn/bedrefinn.db}"
+remote_db="${HETZNER_DB_PATH:-/home/billy/bedrefinn/bedrefinn.db}"
 service="${HETZNER_SERVICE:-bedrefinn}"
 
 if [ ! -f "$local_db" ]; then
@@ -90,16 +90,16 @@ finally:
 PY
 
 restart_service() {
-    ssh "$HETZNER_HOST" "systemctl start $service 2>/dev/null || true"
+    ssh "$hetzner_host" "systemctl start $service 2>/dev/null || true"
 }
 trap 'rm -f "$snapshot"; restart_service' EXIT
 
-ssh "$HETZNER_HOST" "systemctl stop $service 2>/dev/null || true"
-ssh "$HETZNER_HOST" "mkdir -p $(dirname "$remote_db")"
-scp "$snapshot" "$HETZNER_HOST:$remote_db.tmp"
-ssh "$HETZNER_HOST" "rm -f $remote_db-wal $remote_db-shm && mv $remote_db.tmp $remote_db"
+ssh "$hetzner_host" "systemctl stop $service 2>/dev/null || true"
+ssh "$hetzner_host" "mkdir -p $(dirname "$remote_db")"
+scp "$snapshot" "$hetzner_host:$remote_db.tmp"
+ssh "$hetzner_host" "rm -f $remote_db-wal $remote_db-shm && mv $remote_db.tmp $remote_db"
 if [ -n "${HETZNER_DB_OWNER:-}" ]; then
-    ssh "$HETZNER_HOST" "chown $HETZNER_DB_OWNER $remote_db"
+    ssh "$hetzner_host" "chown $HETZNER_DB_OWNER $remote_db"
 fi
 '''
 

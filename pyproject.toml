@@ -21,3 +21,13 @@ postgres = [
     "pgvector>=0.5.1",
     "psycopg[binary,pool]>=3.3.11",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux' and python_version < '3.14'" },
+]

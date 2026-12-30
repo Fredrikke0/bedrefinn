@@ -673,6 +673,7 @@ class IngestionProfileTests(unittest.TestCase):
                     upsert_listing_and_embedding_status=Mock(side_effect=[(1, True, False), (2, False, True)]),
                     insert_listing_images=Mock(side_effect=lambda rows, **kwargs: len(rows)),
                     mark_stale_listings_since_timestamp=Mock(return_value=(0, 0)),
+                    delete_stale_listings=Mock(return_value=(0, [])),
                 )
                 stack.enter_context(patch.dict(sys.modules, {"db": database, "embedder": encoder}))
                 stack.enter_context(patch.object(sys, "argv", ["populate_db.py", "--profile-output", str(output)]))
@@ -703,7 +704,8 @@ class IngestionProfileTests(unittest.TestCase):
                 for stage in ("listing_db_upsert", "image_file_write", "download_queue_put_wait",
                               "embed_queue_get_wait", "prepare_first_submit_and_startup",
                               "prepare_result_wait", "siglip2_inference", "image_db_insert",
-                              "download_shutdown_wait", "embedding_drain_wait", "stale_db_check"):
+                              "download_shutdown_wait", "embedding_drain_wait", "stale_db_check",
+                              "stale_db_delete", "stale_file_cleanup"):
                     self.assertIn(stage, report["stages"])
                 self.assertIsNone(populate_db._profile)
                 database.pool.close.assert_called_once()
@@ -782,6 +784,16 @@ class IngestionProfileTests(unittest.TestCase):
             self.assertEqual(profile.totals["failed"]["count"], 1)
             with patch.object(populate_db, "_profile", None):
                 self.assertEqual(populate_db.profile_call("disabled", lambda: 42), 42)
+
+
+class StaleCleanupTests(unittest.TestCase):
+    def test_delete_image_files_removes_existing_and_ignores_missing(self):
+        with TemporaryDirectory() as directory:
+            existing = Path(directory) / "stale_0.jpg"
+            existing.write_bytes(b"image")
+            missing = Path(directory) / "missing_0.jpg"
+            populate_db.delete_image_files([str(existing), str(missing)])
+            self.assertFalse(existing.exists())
 
 
 class TextEmbeddingTests(unittest.TestCase):
@@ -881,16 +893,19 @@ class SearchAPITests(unittest.TestCase):
         self.assertIsNone(response.json()["source_url"])
 
     def test_random_image_uses_filters_and_returns_seed_metadata(self):
-        with patch.object(db, "get_random_image", return_value={
-            "image_id": 11, "title": "Chair", "local_path": "images/chair.jpg",
-        }) as sample:
-            response = self.client.get("/random-image/", params=[
-                ("category_id", "chairs"), ("category_id", "sofas"), ("free_only", "true"),
-            ])
+        with TemporaryDirectory() as directory:
+            local_image = Path(directory) / "chair.jpg"
+            local_image.write_bytes(b"image")
+            with patch.object(db, "get_random_image", return_value={
+                "image_id": 11, "title": "Chair", "local_path": str(local_image),
+            }) as sample:
+                response = self.client.get("/random-image/", params=[
+                    ("category_id", "chairs"), ("category_id", "sofas"), ("free_only", "true"),
+                ])
         self.assertEqual(response.status_code, 200)
         sample.assert_called_once_with(category_ids=["chairs", "sofas"], free_only=True)
         self.assertEqual(response.json(), {
-            "image_id": 11, "title": "Chair", "image_src": "/images/chair.jpg",
+            "image_id": 11, "title": "Chair", "image_src": f"/{str(local_image).lstrip('/')}",
         })
         self.assertEqual(self.client.get("/search/", params={"image_id": 11}).status_code, 200)
         self.assertIs(self.search.call_args.args[0], self.source)
@@ -904,6 +919,12 @@ class SearchAPITests(unittest.TestCase):
         sample.assert_called_once_with(category_ids=None, free_only=False)
         with patch.object(db, "get_random_image", return_value={
             "image_id": 11, "title": "Chair", "local_path": None, "image_url": "https://example.com/chair.jpg",
+        }):
+            self.assertEqual(self.client.get("/random-image/").json()["image_src"],
+                             "https://example.com/chair.jpg")
+        with patch.object(db, "get_random_image", return_value={
+            "image_id": 11, "title": "Chair", "local_path": "images/missing.jpg",
+            "image_url": "https://example.com/chair.jpg",
         }):
             self.assertEqual(self.client.get("/random-image/").json()["image_src"],
                              "https://example.com/chair.jpg")
@@ -1063,10 +1084,12 @@ class CategoryIngestionTests(unittest.TestCase):
             db, pool=Mock(), ensure_schema=Mock(), upsert_category=Mock(),
             upsert_listing_and_embedding_status=Mock(return_value=(1, False, True)),
             mark_stale_listings_since_timestamp=Mock(return_value=(0, 0)),
+            delete_stale_listings=Mock(return_value=(0, [])),
             delete_listing_images_for_listing=Mock(),
         ))
         self.upsert = db.upsert_listing_and_embedding_status
         self.stale = db.mark_stale_listings_since_timestamp
+        self.deleted_stale = db.delete_stale_listings
         self.deleted = db.delete_listing_images_for_listing
         populate_db.main()
 
@@ -1083,6 +1106,8 @@ class CategoryIngestionTests(unittest.TestCase):
         self.assertEqual([call.kwargs["category_id"] for call in self.upsert.call_args_list], ["tables", "tables", "sofas"])
         self.stale.assert_called_once()
         self.assertEqual(self.stale.call_args.kwargs["category_id"], "tables")
+        self.deleted_stale.assert_called_once()
+        self.assertEqual(self.deleted_stale.call_args.kwargs["category_id"], "tables")
         self.deleted.assert_not_called()
 
     def test_failed_category_is_not_marked_stale(self):
@@ -1289,7 +1314,7 @@ class SearchDatabaseTests(unittest.TestCase):
         """)
         self.conn.execute("""
             CREATE TEMP TABLE listing_images (
-                id integer PRIMARY KEY, listing_id integer,
+                id integer PRIMARY KEY, listing_id integer REFERENCES listings(id) ON DELETE CASCADE,
                 embedding vector(2), image_url text, local_path text
             ) ON COMMIT DROP
         """)
@@ -1382,6 +1407,28 @@ class SearchDatabaseTests(unittest.TestCase):
         self.assertFalse(self.conn.execute("SELECT is_stale FROM listings WHERE id = %s", (other[0],)).fetchone()[0])
         self.assertEqual(db.mark_stale_listings_since_timestamp(["existing"], 100, category_id="tables"), (0, 1))
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM listing_images WHERE id = 10001").fetchone()[0], 1)
+
+    def test_delete_stale_listings_removes_rows_and_returns_image_paths(self):
+        stale = db.upsert_listing_and_embedding_status(
+            "Stale", 100, source_id="stale", source_timestamp=100, category_id="tables",
+        )
+        self.conn.execute(
+            "INSERT INTO listing_images (id, listing_id, local_path) VALUES (10002, %s, %s)",
+            (stale[0], "images/stale_0.jpg"),
+        )
+        db.mark_stale_listings_since_timestamp([], 100, category_id="tables")
+        deleted, paths = db.delete_stale_listings(category_id="tables")
+        self.assertEqual(deleted, 1)
+        self.assertEqual(paths, ["images/stale_0.jpg"])
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM listings WHERE id = %s", (stale[0],)).fetchone()[0], 0,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM listing_images WHERE id = 10002").fetchone()[0], 0,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM listings WHERE category_id = 'sofas'").fetchone()[0], 5,
+        )
 
 
 if __name__ == "__main__":

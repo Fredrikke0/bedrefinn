@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException, Query
 from contextlib import asynccontextmanager
+from pathlib import Path
 import db
 import embedder
 from fastapi.staticfiles import StaticFiles
@@ -15,9 +16,18 @@ async def lifespan(app: FastAPI):
     finally:
         db.pool.close()
 
+Path("images").mkdir(parents=True, exist_ok=True)
 app = FastAPI(lifespan=lifespan)
 app.mount("/images", StaticFiles(directory="images"), name="images")
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+def image_src_for(local_path: str | None, image_url: str | None) -> str | None:
+    """Serve a local image when present, otherwise fall back to the FINN URL."""
+    if local_path and Path(local_path).is_file():
+        return f"/{local_path.lstrip('/')}"
+    return image_url
+
 
 @app.get("/")
 def read_root():
@@ -64,8 +74,7 @@ def search(
 
     formatted_results = []
     for row in results:
-        local_path = row.get("local_path")
-        image_src = f"/{local_path.lstrip('/')}" if local_path else row.get("image_url")
+        image_src = image_src_for(row.get("local_path"), row.get("image_url"))
         similarity = float(row.get("similarity") or 0.0)
         match_score = (
             min(max(similarity, 0.0), 1.0)
@@ -102,11 +111,10 @@ def get_random_image(
     image = db.get_random_image(category_ids=category_id, free_only=free_only)
     if image is None:
         raise HTTPException(status_code=404, detail="No images match the selected filters")
-    local_path = image.get("local_path")
     return {
         "image_id": image["image_id"],
         "title": image["title"],
-        "image_src": f"/{local_path.lstrip('/')}" if local_path else image.get("image_url"),
+        "image_src": image_src_for(image.get("local_path"), image.get("image_url")),
     }
 
 

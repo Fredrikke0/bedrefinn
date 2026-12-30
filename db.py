@@ -321,3 +321,24 @@ def mark_stale_listings_since_timestamp(
             )
             revived = cur.rowcount or 0
     return newly_stale, revived
+
+
+def delete_stale_listings(category_id: str | None = None) -> tuple[int, list[str]]:
+    """Delete stale listings and return (deleted_count, local_image_paths)."""
+    category_filter = " AND l.category_id = %s" if category_id is not None else ""
+    parameters = (category_id,) if category_id is not None else ()
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT li.local_path FROM listing_images li "
+                "JOIN listings l ON l.id = li.listing_id "
+                "WHERE l.is_stale = TRUE AND li.local_path IS NOT NULL" + category_filter,
+                parameters,
+            )
+            local_paths = [row[0] for row in cur.fetchall()]
+            cur.execute(
+                "DELETE FROM listings l WHERE l.is_stale = TRUE" + category_filter,
+                parameters,
+            )
+            deleted = cur.rowcount or 0
+    return deleted, local_paths

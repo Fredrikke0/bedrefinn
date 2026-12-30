@@ -12,3 +12,4 @@ wheels/
 .env
 images/
 benchmark_data/
+*.dump

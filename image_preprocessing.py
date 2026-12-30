@@ -38,7 +38,9 @@ def load_processor(model_id: str, local_files_only: bool = False):
     config, kwargs = SiglipProcessor.get_processor_dict(
         model_id, local_files_only=local_files_only,
     )
-    return SiglipProcessor.from_args_and_dict([image_processor, tokenizer], config, **kwargs)
+    return SiglipProcessor.from_dict(
+        config, image_processor=image_processor, tokenizer=tokenizer, **kwargs,
+    )
 
 
 def initialize_worker(ready, model_id: str):

@@ -488,6 +488,14 @@ def wipe_image_dir(image_dir: str) -> None:
             tqdm.write(f"Error deleting image file {entry}: {e}", file=sys.stderr)
 
 
+def delete_image_files(local_paths: list[str]) -> None:
+    for local_path in local_paths:
+        try:
+            Path(local_path).unlink(missing_ok=True)
+        except OSError as e:
+            tqdm.write(f"Error deleting image file {local_path}: {e}", file=sys.stderr)
+
+
 def embed_worker(
     embed_queue: queue.Queue,
     batch_size: int,
@@ -880,9 +888,13 @@ def run_ingestion(args) -> None:
                     oldest_seen_timestamp,
                     category_id=category_id,
                 )
+                deleted, stale_paths = profile_call(
+                    "stale_db_delete", db.delete_stale_listings, category_id=category_id,
+                )
+                profile_call("stale_file_cleanup", delete_image_files, stale_paths)
                 print(
                     f"Stale check ({category_id}): {newly_stale} marked stale, "
-                    f"{revived} revived (saw {len(seen_source_ids)} active)."
+                    f"{deleted} deleted, {revived} revived (saw {len(seen_source_ids)} active)."
                 )
         print(f"Listings summary: scanned={processed}, new={new_listings}")
         download_error_count = download_errors.snapshot()
